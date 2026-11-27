@@ -1,0 +1,15 @@
+{
+  "name": "lanbeam",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Ultra-lightweight Rust LAN screen broadcast & remote control (Windows 10 Home <-> macOS)",
+  "scripts": {
+    "dev": "cargo run",
+    "start": "cargo run --release",
+    "build": "cargo build --release",
+    "share:demo": "cargo run --release -- --demo-share",
+    "test": "cargo test --release",
+    "lint": "cargo clippy --all-targets -- -D warnings",
+    "check": "cargo clippy --all-targets -- -D warnings && cargo test --release"
+  }
+}
