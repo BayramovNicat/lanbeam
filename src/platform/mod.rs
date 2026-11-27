@@ -115,7 +115,7 @@ pub fn local_hostname() -> String {
             }
         }
     }
-    "Mac-Win-Node".to_string()
+    "LanBeam-Node".to_string()
 }
 
 pub fn local_ipv4() -> Ipv4Addr {

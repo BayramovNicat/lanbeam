@@ -28,7 +28,7 @@ Launch on Windows to share your screen; launch the same binary on macOS to auto-
 git clone https://github.com/BayramovNicat/lanbeam.git
 cd lanbeam
 cargo build --release
-.\target\release\mac-win.exe
+.\target\release\lanbeam.exe
 ```
 
 1. Allow Private Network firewall access if Windows Defender prompts.
@@ -40,7 +40,7 @@ cargo build --release
 git clone https://github.com/BayramovNicat/lanbeam.git
 cd lanbeam
 cargo build --release
-./target/release/mac-win
+./target/release/lanbeam
 ```
 
 1. Your Windows PC appears automatically under **Discovered Devices** — click it to connect.

@@ -557,6 +557,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "lanbeam"
+version = "0.1.0"
+dependencies = [
+ "jpeg-encoder",
+ "lz4_flex",
+ "socket2",
+ "softbuffer",
+ "windows",
+ "winit",
+ "zune-jpeg",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -613,19 +626,6 @@ name = "lz4_flex"
 version = "0.11.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13591d77a9b6d941f7e6fcade7f9dfd9e801308752bde50c0a9bb5852778c22c"
-
-[[package]]
-name = "mac-win"
-version = "0.1.0"
-dependencies = [
- "jpeg-encoder",
- "lz4_flex",
- "socket2",
- "softbuffer",
- "windows",
- "winit",
- "zune-jpeg",
-]
 
 [[package]]
 name = "memchr"

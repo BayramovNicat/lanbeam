@@ -173,7 +173,7 @@ impl App {
         }) {
             Ok(session) => {
                 if let (Some(win), Ok(fb)) = (&self.window, session.fb.lock()) {
-                    win.set_title(&format!("mac-win - {} ({}x{})", fb.hostname, fb.width, fb.height));
+                    win.set_title(&format!("lanbeam - {} ({}x{})", fb.hostname, fb.width, fb.height));
                 }
                 self.viewer = Some(session);
                 self.toolbar_visible = false;
@@ -191,7 +191,7 @@ impl App {
         self.toolbar_visible = false;
         self.force_full_redraw = true;
         if let Some(win) = &self.window {
-            win.set_title("mac-win");
+            win.set_title("lanbeam");
         }
         self.request_redraw();
     }
@@ -265,7 +265,7 @@ impl App {
 
         // Header bar
         fill_rect(buf, win_w, win_h, UiRect { x: 0, y: 0, w: win_w as i32, h: 64 }, 0x001B_2230);
-        draw_text(buf, win_w, win_h, 24, 16, "MAC-WIN", 0x00F1_F5F9, 2);
+        draw_text(buf, win_w, win_h, 24, 16, "LANBEAM", 0x00F1_F5F9, 2);
         let subtitle = format!("{}  ({}:{})", self.hostname, self.local_ip, self.port);
         draw_text(buf, win_w, win_h, 24, 42, &subtitle, 0x0094_A3B8, 1);
 
@@ -548,7 +548,7 @@ impl ApplicationHandler<AppEvent> for App {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("mac-win")
+            .with_title("lanbeam")
             .with_inner_size(LogicalSize::new(680.0, 480.0));
         if let Ok(win) = event_loop.create_window(attrs) {
             let win = Arc::new(win);
