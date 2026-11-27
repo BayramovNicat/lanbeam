@@ -474,12 +474,7 @@ impl App {
             let Ok(mut fb) = viewer.fb.lock() else {
                 return;
             };
-            let dirty = if self.force_full_redraw || self.toolbar_visible {
-                fb.dirty = None;
-                None
-            } else {
-                fb.dirty.take()
-            };
+            fb.dirty = None;
             let disc = if !fb.connected {
                 Some(fb.error.clone().unwrap_or_else(|| "Disconnected".to_string()))
             } else {
@@ -487,8 +482,11 @@ impl App {
             };
 
             let vp = compute_viewport(win_w, win_h, fb.width as usize, fb.height as usize, self.fit_to_window);
-            if dirty.is_none() {
-                buf.fill(0x000A_0D12);
+            // softbuffer does not preserve previous frame contents across buffer_mut() calls on macOS,
+            // so always blit the full cached framebuffer (which is already updated incrementally by TileDecoder).
+            let bg = 0x000A_0D12;
+            if vp.x > 0 || vp.y > 0 || vp.x + vp.w < win_w as i32 || vp.y + vp.h < win_h as i32 {
+                buf.fill(bg);
             }
             blit_scaled_xrgb(
                 buf,
@@ -498,7 +496,7 @@ impl App {
                 fb.width as usize,
                 fb.height as usize,
                 vp,
-                dirty,
+                None,
             );
             (
                 fb.width as usize,
