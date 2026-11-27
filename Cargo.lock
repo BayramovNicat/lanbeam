@@ -952,6 +952,7 @@ dependencies = [
 name = "lanbeam"
 version = "0.1.0"
 dependencies = [
+ "block2 0.6.2",
  "jpeg-encoder",
  "lz4_flex",
  "objc2 0.6.5",

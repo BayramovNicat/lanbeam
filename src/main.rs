@@ -212,6 +212,11 @@ impl App {
                 v.send_key(0x2C, true);
                 v.send_key(0x2C, false);
             }
+            RemoteShortcut::CapsLockToggle => {
+                // Caps Lock (VK_CAPITAL)
+                v.send_key(0x14, true);
+                v.send_key(0x14, false);
+            }
         }
     }
 
@@ -814,6 +819,16 @@ impl ApplicationHandler<AppEvent> for App {
             {
                 self.window = Some(win);
                 self.surface = Some(surf);
+                #[cfg(target_os = "macos")]
+                {
+                    let caps_proxy = self.proxy.clone();
+                    platform::install_caps_lock_monitor(
+                        Arc::clone(&self.shortcut_tap_active),
+                        move |sc| {
+                            let _ = caps_proxy.send_event(AppEvent::RemoteShortcut(sc));
+                        },
+                    );
+                }
             }
         }
     }

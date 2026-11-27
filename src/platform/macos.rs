@@ -2,14 +2,17 @@ use crate::platform::{ClipboardPayload, RemoteShortcut};
 use crate::protocol::{
     ClipboardFormat, MAX_CLIPBOARD_BYTES, decode_clipboard_image, encode_clipboard_image,
 };
+use block2::RcBlock;
 use objc2::AnyThread;
 use objc2_app_kit::{
-    NSBitmapFormat, NSBitmapImageFileType, NSBitmapImageRep, NSCalibratedRGBColorSpace,
-    NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
+    NSBitmapFormat, NSBitmapImageFileType, NSBitmapImageRep, NSCalibratedRGBColorSpace, NSEvent,
+    NSEventMask, NSEventModifierFlags, NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString,
+    NSPasteboardTypeTIFF,
 };
 use objc2_foundation::{NSDictionary, NSString};
+use std::cell::Cell;
 use std::ffi::c_void;
-use std::ptr;
+use std::ptr::{self, NonNull};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -328,4 +331,29 @@ where
                 drop(Box::from_raw(ctx_ptr));
             }
         });
+}
+
+/// Installs a zero-permission local AppKit event monitor for Caps Lock (`flagsChanged`).
+/// `winit` drops CapsLock on macOS because `flagsChanged` for keyCode 0x39 doesn't map
+/// to a standard modifier in `winit`'s `key_to_modifier`. Must be called on the main thread.
+pub fn install_caps_lock_monitor<F>(active: Arc<AtomicBool>, on_shortcut: F)
+where
+    F: Fn(RemoteShortcut) + 'static,
+{
+    let initial_caps = NSEvent::modifierFlags_class().contains(NSEventModifierFlags::CapsLock);
+    let last_caps = Cell::new(initial_caps);
+    let block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
+        let event = unsafe { event_ptr.as_ref() };
+        let caps_now = event.modifierFlags().contains(NSEventModifierFlags::CapsLock);
+        let prev = last_caps.replace(caps_now);
+        if caps_now != prev && active.load(Ordering::Relaxed) {
+            on_shortcut(RemoteShortcut::CapsLockToggle);
+        }
+        event_ptr.as_ptr()
+    });
+    if let Some(monitor) =
+        unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::FlagsChanged, &block) }
+    {
+        std::mem::forget(monitor);
+    }
 }

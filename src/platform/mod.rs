@@ -24,6 +24,8 @@ pub enum RemoteShortcut {
     WinSnip,
     /// Windows PrintScreen, mapped from macOS Cmd+Shift+3
     PrintScreen,
+    /// Windows Caps Lock toggle (VK_CAPITAL), since winit drops CapsLock flagsChanged on macOS
+    CapsLockToggle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +117,16 @@ where
     F: Fn(RemoteShortcut) + Send + 'static,
 {
     macos::start_shortcut_tap(active, on_shortcut);
+}
+
+#[cfg(target_os = "macos")]
+pub fn install_caps_lock_monitor<F>(
+    active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    on_shortcut: F,
+) where
+    F: Fn(RemoteShortcut) + 'static,
+{
+    macos::install_caps_lock_monitor(active, on_shortcut);
 }
 
 pub fn can_share_screen(demo_share: bool) -> bool {
