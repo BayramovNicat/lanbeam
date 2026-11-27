@@ -26,7 +26,9 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{CursorIcon, Window, WindowId};
+use winit::window::{CursorIcon, Icon, Window, WindowId};
+
+const WINDOW_ICON_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
 
 #[derive(Debug, Clone, Copy)]
 enum AppEvent {
@@ -614,10 +616,13 @@ impl ApplicationHandler<AppEvent> for App {
         if self.window.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
+        let mut attrs = Window::default_attributes()
             .with_title("lanbeam")
             .with_inner_size(LogicalSize::new(560.0, 440.0))
             .with_min_inner_size(LogicalSize::new(460.0, 360.0));
+        if let Ok(icon) = Icon::from_rgba(WINDOW_ICON_RGBA.to_vec(), 64, 64) {
+            attrs = attrs.with_window_icon(Some(icon));
+        }
         if let Ok(win) = event_loop.create_window(attrs) {
             let win = Arc::new(win);
             if let Ok(ctx) = Context::new(win.clone())
