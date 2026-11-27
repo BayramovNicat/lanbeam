@@ -5,7 +5,7 @@ use crate::protocol::{
 use std::collections::HashSet;
 use std::io;
 use std::mem::{size_of, zeroed};
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HMODULE, RECT};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -41,10 +41,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
-    SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    CURSOR_SHOWING, CURSORINFO, CreateWindowExW, GetCursorInfo, GetSystemMetrics, HWND_MESSAGE,
+    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
-use windows::core::Interface;
+use windows::core::{Interface, w};
 
 pub fn init_dpi_awareness() {
     unsafe {
@@ -646,6 +647,48 @@ fn send_vk(vk: u16, pressed: bool) {
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
 
+fn clipboard_owner_hwnd() -> Option<HWND> {
+    thread_local! {
+        static CLIP_HWND: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    }
+    CLIP_HWND.with(|cell| {
+        let raw = cell.get();
+        if raw != 0 {
+            return Some(HWND(raw as *mut _));
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+            .ok()?
+        };
+        cell.set(hwnd.0 as isize);
+        Some(hwnd)
+    })
+}
+
+fn open_clipboard_with_retry() -> bool {
+    let hwnd = clipboard_owner_hwnd();
+    for _ in 0..5 {
+        if unsafe { OpenClipboard(hwnd) }.is_ok() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    false
+}
+
 pub fn clipboard_change_count() -> u64 {
     unsafe { GetClipboardSequenceNumber() as u64 }
 }
@@ -657,7 +700,7 @@ pub fn read_clipboard() -> Option<ClipboardPayload> {
         if !has_dib && !has_text {
             return None;
         }
-        if OpenClipboard(None).is_err() {
+        if !open_clipboard_with_retry() {
             return None;
         }
         let result = if has_dib {
@@ -795,7 +838,7 @@ pub fn write_clipboard(payload: &ClipboardPayload) -> bool {
             let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
             let byte_len = utf16.len() * 2;
             unsafe {
-                if OpenClipboard(None).is_err() {
+                if !open_clipboard_with_retry() {
                     return false;
                 }
                 let _ = EmptyClipboard();
@@ -837,7 +880,7 @@ pub fn write_clipboard(payload: &ClipboardPayload) -> bool {
             };
 
             unsafe {
-                if OpenClipboard(None).is_err() {
+                if !open_clipboard_with_retry() {
                     return false;
                 }
                 let _ = EmptyClipboard();

@@ -912,6 +912,19 @@ impl ApplicationHandler<AppEvent> for App {
             }
             WindowEvent::ModifiersChanged(mods) => {
                 self.modifiers = mods.state();
+                if self.viewer.is_some() {
+                    let ctrl_wanted = self.modifiers.control_key()
+                        || (self.map_cmd_to_ctrl && self.modifiers.super_key());
+                    if !ctrl_wanted {
+                        for vk in [0xA2u16, 0xA3u16] {
+                            if self.held_remote_vks.remove(&vk)
+                                && let Some(v) = &self.viewer
+                            {
+                                v.send_key(vk, false);
+                            }
+                        }
+                    }
+                }
             }
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
@@ -1045,6 +1058,20 @@ impl ApplicationHandler<AppEvent> for App {
                             self.sync_local_clipboard_to_remote(false);
                         }
                         if let Some(vk) = platform::keycode_to_vk(code, self.map_cmd_to_ctrl) {
+                            // If Cmd->Ctrl is active and Cmd is held, guarantee VK_LCONTROL is down
+                            // before forwarding the shortcut key (guards against missed flagsChanged).
+                            if pressed
+                                && self.map_cmd_to_ctrl
+                                && self.modifiers.super_key()
+                                && vk != 0xA2
+                                && vk != 0xA3
+                                && !self.held_remote_vks.contains(&0xA2)
+                                && !self.held_remote_vks.contains(&0xA3)
+                                && let Some(v) = &self.viewer
+                            {
+                                self.held_remote_vks.insert(0xA2);
+                                v.send_key(0xA2, true);
+                            }
                             if pressed {
                                 self.held_remote_vks.insert(vk);
                             } else {
