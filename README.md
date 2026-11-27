@@ -43,11 +43,11 @@ cargo build --release
 ./target/release/lanbeam
 ```
 
-Or build a standalone `dist/lanbeam.app` bundle (with app icon & `Info.plist`):
+Or build a standalone `dist/LanBeam.app` bundle (with app icon & `Info.plist`):
 
 ```bash
 bash scripts/package_macos.sh
-open dist/lanbeam.app
+open dist/LanBeam.app
 ```
 
 1. Your Windows PC appears automatically under **Discovered Devices** — click it to connect.

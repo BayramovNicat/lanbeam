@@ -184,7 +184,7 @@ impl App {
         }) {
             Ok(session) => {
                 if let (Some(win), Ok(fb)) = (&self.window, session.fb.lock()) {
-                    win.set_title(&format!("lanbeam - {} ({}x{})", fb.hostname, fb.width, fb.height));
+                    win.set_title(&format!("LanBeam - {} ({}x{})", fb.hostname, fb.width, fb.height));
                     win.set_cursor(CursorIcon::Default);
                 }
                 self.viewer = Some(session);
@@ -203,7 +203,7 @@ impl App {
         self.toolbar_visible = false;
         self.force_full_redraw = true;
         if let Some(win) = &self.window {
-            win.set_title("lanbeam");
+            win.set_title("LanBeam");
             win.set_cursor(CursorIcon::Default);
         }
         self.request_redraw();
@@ -617,7 +617,7 @@ impl ApplicationHandler<AppEvent> for App {
             return;
         }
         let mut attrs = Window::default_attributes()
-            .with_title("lanbeam")
+            .with_title("LanBeam")
             .with_inner_size(LogicalSize::new(560.0, 440.0))
             .with_min_inner_size(LogicalSize::new(460.0, 360.0));
         if let Ok(icon) = Icon::from_rgba(WINDOW_ICON_RGBA.to_vec(), 64, 64) {
