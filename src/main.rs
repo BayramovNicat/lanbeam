@@ -17,16 +17,16 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use ui_draw::{
-    UiRect, blit_scaled_xrgb, compute_viewport, draw_border, draw_cursor_overlay, draw_text,
-    fill_rect,
+    UiRect, blit_scaled_xrgb, compute_viewport, draw_cursor_overlay, draw_rounded_border,
+    draw_text, fill_circle, fill_rect, fill_rounded_rect, text_width,
 };
 use viewer::ViewerSession;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, NamedKey, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
+use winit::window::{CursorIcon, Window, WindowId};
 
 #[derive(Debug, Clone, Copy)]
 enum AppEvent {
@@ -69,6 +69,7 @@ struct App {
     manual_addr: String,
     manual_focused: bool,
     status_error: Option<String>,
+    modifiers: ModifiersState,
 
     // Viewer state
     map_cmd_to_ctrl: bool,
@@ -119,6 +120,7 @@ impl App {
             manual_addr: String::new(),
             manual_focused: false,
             status_error: None,
+            modifiers: ModifiersState::empty(),
             map_cmd_to_ctrl: cfg!(target_os = "macos"),
             fit_to_window: true,
             toolbar_visible: false,
@@ -127,6 +129,13 @@ impl App {
             hovered_action: None,
             hit_boxes: Vec::new(),
         }
+    }
+
+    fn ui_scale(&self) -> i32 {
+        self.window
+            .as_ref()
+            .map(|w| w.scale_factor().round().clamp(1.0, 3.0) as i32)
+            .unwrap_or(1)
     }
 
     fn toggle_sharing(&mut self) {
@@ -174,6 +183,7 @@ impl App {
             Ok(session) => {
                 if let (Some(win), Ok(fb)) = (&self.window, session.fb.lock()) {
                     win.set_title(&format!("lanbeam - {} ({}x{})", fb.hostname, fb.width, fb.height));
+                    win.set_cursor(CursorIcon::Default);
                 }
                 self.viewer = Some(session);
                 self.toolbar_visible = false;
@@ -192,6 +202,7 @@ impl App {
         self.force_full_redraw = true;
         if let Some(win) = &self.window {
             win.set_title("lanbeam");
+            win.set_cursor(CursorIcon::Default);
         }
         self.request_redraw();
     }
@@ -260,111 +271,159 @@ impl App {
             self.peers = d.peers_snapshot();
         }
 
+        let s = self.ui_scale();
+        let pad = 24 * s;
+        let card_w = (win_w as i32 - pad * 2).max(280 * s);
+
         // Background
-        buf.fill(0x0012_161F);
+        buf.fill(0x000D_1117);
 
-        // Header bar
-        fill_rect(buf, win_w, win_h, UiRect { x: 0, y: 0, w: win_w as i32, h: 64 }, 0x001B_2230);
-        draw_text(buf, win_w, win_h, 24, 16, "LANBEAM", 0x00F1_F5F9, 2);
-        let subtitle = format!("{}  ({}:{})", self.hostname, self.local_ip, self.port);
-        draw_text(buf, win_w, win_h, 24, 42, &subtitle, 0x0094_A3B8, 1);
+        // Top Header
+        let header_h = 74 * s;
+        fill_rect(buf, win_w, win_h, UiRect { x: 0, y: 0, w: win_w as i32, h: header_h }, 0x0015_1B24);
+        fill_rect(buf, win_w, win_h, UiRect { x: 0, y: header_h - s, w: win_w as i32, h: s }, 0x0024_2E3D);
 
-        let mut y = 84;
-        let card_w = (win_w as i32 - 48).max(280);
+        draw_text(buf, win_w, win_h, pad, 16 * s, "LANBEAM", 0x00F8_FAFC, 2 * s);
+        let sub_scale = (s + 1) / 2 + s / 2; // 1 on 1x, 2 on 2x
+        let subtitle = format!("{}  |  {}:{}", self.hostname, self.local_ip, self.port);
+        draw_text(buf, win_w, win_h, pad, 44 * s, &subtitle, 0x008B_9BB4, sub_scale.max(s));
 
-        // Share Section (Windows or --demo-share)
+        // Status pill on right of header
+        let (pill_txt, pill_bg, pill_dot) = if self.host.is_some() {
+            ("SHARING", 0x0014_3324, 0x0022_C55E)
+        } else {
+            ("READY", 0x001E_293B, 0x0038_BDF8)
+        };
+        let pill_w = text_width(pill_txt, s) + 34 * s;
+        let pill_rect = UiRect {
+            x: win_w as i32 - pad - pill_w,
+            y: 23 * s,
+            w: pill_w,
+            h: 28 * s,
+        };
+        fill_rounded_rect(buf, win_w, win_h, pill_rect, 14 * s, pill_bg);
+        fill_circle(buf, win_w, win_h, pill_rect.x + 14 * s, pill_rect.y + 14 * s, 4 * s, pill_dot);
+        draw_text(buf, win_w, win_h, pill_rect.x + 24 * s, pill_rect.y + 10 * s, pill_txt, 0x00E2_E8F0, s);
+
+        let mut y = header_h + 20 * s;
+
+        // Share Card (Windows or --demo-share)
         if self.can_share {
             let sharing = self.host.is_some();
-            let card_rect = UiRect { x: 24, y, w: card_w, h: 78 };
-            fill_rect(buf, win_w, win_h, card_rect, 0x001A_212E);
-            draw_border(buf, win_w, win_h, card_rect, 0x002B_3649);
+            let card_h = 84 * s;
+            let card_rect = UiRect { x: pad, y, w: card_w, h: card_h };
+            draw_rounded_border(buf, win_w, win_h, card_rect, 10 * s, s, 0x0026_3244, 0x0016_1D27);
 
-            let btn_rect = UiRect { x: 40, y: y + 19, w: 170, h: 40 };
+            let btn_w = 166 * s;
+            let btn_h = 42 * s;
+            let btn_rect = UiRect { x: pad + 16 * s, y: y + 21 * s, w: btn_w, h: btn_h };
+            let hovered = self.hovered_action == Some(HitAction::ToggleShare);
             let btn_color = if sharing {
-                if self.hovered_action == Some(HitAction::ToggleShare) { 0x00DC_2626 } else { 0x00B9_1C1C }
-            } else if self.hovered_action == Some(HitAction::ToggleShare) {
-                0x0025_63EB
+                if hovered { 0x00EF_4444 } else { 0x00DC_2626 }
+            } else if hovered {
+                0x003B_82F6
             } else {
-                0x001D_4ED8
+                0x0025_63EB
             };
-            fill_rect(buf, win_w, win_h, btn_rect, btn_color);
+            fill_rounded_rect(buf, win_w, win_h, btn_rect, 8 * s, btn_color);
             let btn_label = if sharing { "Stop Sharing" } else { "Start Sharing" };
-            draw_text(buf, win_w, win_h, btn_rect.x + 28, btn_rect.y + 16, btn_label, 0x00FF_FFFF, 1);
+            let lbl_x = btn_rect.x + (btn_w - text_width(btn_label, s)) / 2;
+            draw_text(buf, win_w, win_h, lbl_x, btn_rect.y + 17 * s, btn_label, 0x00FF_FFFF, s);
             self.hit_boxes.push(HitBox { rect: btn_rect, action: HitAction::ToggleShare });
 
             let status_txt = match self.host.as_ref().map(|h| h.status()) {
                 None | Some(HostStatus::Stopped) => "Standby (0% CPU until connected)".to_string(),
-                Some(HostStatus::Listening) => "Sharing on LAN - waiting for Mac...".to_string(),
+                Some(HostStatus::Listening) => "Broadcasting on LAN - ready for Mac".to_string(),
                 Some(HostStatus::Streaming { viewer_addr, fps, kbps }) => {
                     format!("Live: {viewer_addr} | {fps} fps | {kbps} kbps")
                 }
                 Some(HostStatus::Error(e)) => format!("Error: {e}"),
             };
-            draw_text(buf, win_w, win_h, 230, y + 35, &status_txt, 0x00CB_D5E1, 1);
-            y += 96;
+            draw_text(buf, win_w, win_h, btn_rect.x + btn_w + 18 * s, y + 38 * s, &status_txt, 0x00CB_D5E1, s);
+            y += card_h + 20 * s;
         }
 
-        // Discovered Devices Header
-        draw_text(buf, win_w, win_h, 24, y + 6, "DISCOVERED DEVICES", 0x0094_A3B8, 1);
-        let scan_rect = UiRect { x: win_w as i32 - 110, y, w: 86, h: 24 };
-        let scan_col = if self.hovered_action == Some(HitAction::ScanPeers) { 0x0033_4155 } else { 0x0024_2F40 };
-        fill_rect(buf, win_w, win_h, scan_rect, scan_col);
-        draw_text(buf, win_w, win_h, scan_rect.x + 26, scan_rect.y + 8, "Scan", 0x00E2_E8F0, 1);
+        // Discovered Devices Section
+        draw_text(buf, win_w, win_h, pad, y + 7 * s, "DISCOVERED DEVICES", 0x0094_A3B8, s);
+        let scan_w = 88 * s;
+        let scan_rect = UiRect { x: win_w as i32 - pad - scan_w, y, w: scan_w, h: 26 * s };
+        let scan_col = if self.hovered_action == Some(HitAction::ScanPeers) { 0x0033_4155 } else { 0x001E_293B };
+        draw_rounded_border(buf, win_w, win_h, scan_rect, 6 * s, s, 0x0033_4155, scan_col);
+        let scan_lbl_x = scan_rect.x + (scan_w - text_width("Scan LAN", s)) / 2;
+        draw_text(buf, win_w, win_h, scan_lbl_x, scan_rect.y + 9 * s, "Scan LAN", 0x00E2_E8F0, s);
         self.hit_boxes.push(HitBox { rect: scan_rect, action: HitAction::ScanPeers });
-        y += 34;
+        y += 34 * s;
 
         if self.peers.is_empty() {
-            let empty_rect = UiRect { x: 24, y, w: card_w, h: 56 };
-            fill_rect(buf, win_w, win_h, empty_rect, 0x0017_1D28);
-            draw_border(buf, win_w, win_h, empty_rect, 0x0024_2E3F);
+            let empty_h = 84 * s;
+            let empty_rect = UiRect { x: pad, y, w: card_w, h: empty_h };
+            draw_rounded_border(buf, win_w, win_h, empty_rect, 10 * s, s, 0x0021_2B3A, 0x0013_1821);
             draw_text(
                 buf,
                 win_w,
                 win_h,
-                40,
-                y + 24,
-                "Searching LAN... Click Start Sharing on Windows PC",
-                0x0064_748B,
-                1,
+                pad + 20 * s,
+                y + 24 * s,
+                "Searching LAN for shared Windows PCs...",
+                0x0094_A3B8,
+                s,
             );
-            y += 72;
+            draw_text(
+                buf,
+                win_w,
+                win_h,
+                pad + 20 * s,
+                y + 48 * s,
+                "Open lanbeam on Windows 10 and click Start Sharing.",
+                0x0064_748B,
+                s,
+            );
+            y += empty_h + 22 * s;
         } else {
-            for (idx, peer) in self.peers.iter().enumerate().take(5) {
-                let row_rect = UiRect { x: 24, y, w: card_w, h: 54 };
+            for (idx, peer) in self.peers.iter().enumerate().take(4) {
+                let row_h = 64 * s;
+                let row_rect = UiRect { x: pad, y, w: card_w, h: row_h };
                 let hovered = self.hovered_action == Some(HitAction::ConnectPeer(idx));
-                fill_rect(buf, win_w, win_h, row_rect, if hovered { 0x0022_2D3F } else { 0x001A_212E });
-                draw_border(buf, win_w, win_h, row_rect, 0x002B_3649);
+                let bg = if hovered { 0x001E_293B } else { 0x0016_1D27 };
+                let border = if hovered { 0x003B_82F6 } else { 0x0026_3244 };
+                draw_rounded_border(buf, win_w, win_h, row_rect, 10 * s, s, border, bg);
 
-                draw_text(buf, win_w, win_h, 40, y + 14, &peer.hostname, 0x00F8_FAFC, 1);
-                let info = format!("{}:{}  ({}x{})", peer.ip, peer.port, peer.width, peer.height);
-                draw_text(buf, win_w, win_h, 40, y + 32, &info, 0x0094_A3B8, 1);
+                fill_circle(buf, win_w, win_h, pad + 20 * s, y + 32 * s, 5 * s, 0x0022_C55E);
+                draw_text(buf, win_w, win_h, pad + 36 * s, y + 16 * s, &peer.hostname, 0x00F8_FAFC, s);
+                let info = format!("{}:{}  |  {}x{}", peer.ip, peer.port, peer.width, peer.height);
+                draw_text(buf, win_w, win_h, pad + 36 * s, y + 38 * s, &info, 0x008B_9BB4, s);
 
-                let c_rect = UiRect { x: 24 + card_w - 110, y: y + 11, w: 94, h: 32 };
-                fill_rect(buf, win_w, win_h, c_rect, if hovered { 0x0016_A34A } else { 0x0015_803D });
-                draw_text(buf, win_w, win_h, c_rect.x + 18, c_rect.y + 12, "Connect", 0x00FF_FFFF, 1);
+                let c_w = 100 * s;
+                let c_rect = UiRect { x: pad + card_w - c_w - 14 * s, y: y + 15 * s, w: c_w, h: 34 * s };
+                fill_rounded_rect(buf, win_w, win_h, c_rect, 7 * s, if hovered { 0x0016_A34A } else { 0x0015_803D });
+                let cx = c_rect.x + (c_w - text_width("Connect", s)) / 2;
+                draw_text(buf, win_w, win_h, cx, c_rect.y + 13 * s, "Connect", 0x00FF_FFFF, s);
 
                 self.hit_boxes.push(HitBox {
                     rect: row_rect,
                     action: HitAction::ConnectPeer(idx),
                 });
-                y += 62;
+                y += row_h + 10 * s;
             }
-            y += 8;
+            y += 12 * s;
         }
 
-        // Manual IP:Port Fallback
-        draw_text(buf, win_w, win_h, 24, y + 4, "DIRECT IP CONNECT", 0x0094_A3B8, 1);
-        y += 22;
-        let input_w = (card_w - 116).max(140);
-        let input_rect = UiRect { x: 24, y, w: input_w, h: 36 };
-        fill_rect(buf, win_w, win_h, input_rect, 0x000D_1117);
-        draw_border(
-            buf,
-            win_w,
-            win_h,
-            input_rect,
-            if self.manual_focused { 0x003B_82F6 } else { 0x0033_4155 },
-        );
+        // Direct IP Connect
+        draw_text(buf, win_w, win_h, pad, y, "DIRECT IP CONNECT", 0x0094_A3B8, s);
+        y += 20 * s;
+        let go_w = 112 * s;
+        let input_w = (card_w - go_w - 10 * s).max(160 * s);
+        let input_h = 40 * s;
+        let input_rect = UiRect { x: pad, y, w: input_w, h: input_h };
+        let input_border = if self.manual_focused {
+            0x003B_82F6
+        } else if self.hovered_action == Some(HitAction::FocusManualInput) {
+            0x0047_5569
+        } else {
+            0x0026_3244
+        };
+        draw_rounded_border(buf, win_w, win_h, input_rect, 8 * s, s, input_border, 0x000A_0E14);
+
         let display_ip = if self.manual_addr.is_empty() && !self.manual_focused {
             "e.g. 192.168.1.50"
         } else {
@@ -375,23 +434,33 @@ impl App {
         } else {
             0x00F1_F5F9
         };
-        draw_text(buf, win_w, win_h, input_rect.x + 12, input_rect.y + 14, display_ip, ip_col, 1);
+        let txt_x = input_rect.x + 14 * s;
+        let txt_y = input_rect.y + 16 * s;
+        draw_text(buf, win_w, win_h, txt_x, txt_y, display_ip, ip_col, s);
+        if self.manual_focused {
+            let caret_x = txt_x + text_width(&self.manual_addr, s) + 2 * s;
+            fill_rect(buf, win_w, win_h, UiRect { x: caret_x, y: input_rect.y + 11 * s, w: 2 * s, h: 18 * s }, 0x0060_A5FA);
+        }
         self.hit_boxes.push(HitBox {
             rect: input_rect,
             action: HitAction::FocusManualInput,
         });
 
-        let go_rect = UiRect { x: 24 + input_w + 10, y, w: 106, h: 36 };
-        let go_col = if self.hovered_action == Some(HitAction::ConnectManual) { 0x0025_63EB } else { 0x001D_4ED8 };
-        fill_rect(buf, win_w, win_h, go_rect, go_col);
-        draw_text(buf, win_w, win_h, go_rect.x + 24, go_rect.y + 14, "Connect", 0x00FF_FFFF, 1);
+        let go_rect = UiRect { x: pad + input_w + 10 * s, y, w: go_w, h: input_h };
+        let go_col = if self.hovered_action == Some(HitAction::ConnectManual) { 0x003B_82F6 } else { 0x0025_63EB };
+        fill_rounded_rect(buf, win_w, win_h, go_rect, 8 * s, go_col);
+        let go_x = go_rect.x + (go_w - text_width("Connect", s)) / 2;
+        draw_text(buf, win_w, win_h, go_x, go_rect.y + 16 * s, "Connect", 0x00FF_FFFF, s);
         self.hit_boxes.push(HitBox {
             rect: go_rect,
             action: HitAction::ConnectManual,
         });
 
         if let Some(err) = &self.status_error {
-            draw_text(buf, win_w, win_h, 24, y + 48, err, 0x00F8_7171, 1);
+            let err_y = y + input_h + 14 * s;
+            let err_rect = UiRect { x: pad, y: err_y, w: card_w, h: 36 * s };
+            draw_rounded_border(buf, win_w, win_h, err_rect, 8 * s, s, 0x007F_1D1D, 0x002A_1215);
+            draw_text(buf, win_w, win_h, err_rect.x + 14 * s, err_rect.y + 14 * s, err, 0x00FC_A5A5, s);
         }
     }
 
@@ -401,7 +470,7 @@ impl App {
             return;
         };
 
-        let (src_w, src_h, dirty, cx, cy, cvis, fps, kbps, hostname, disconnected_err) = {
+        let (src_w, src_h, cx, cy, cvis, fps, kbps, hostname, disconnected_err) = {
             let Ok(mut fb) = viewer.fb.lock() else {
                 return;
             };
@@ -434,7 +503,6 @@ impl App {
             (
                 fb.width as usize,
                 fb.height as usize,
-                dirty,
                 fb.cursor_x,
                 fb.cursor_y,
                 fb.cursor_visible,
@@ -451,7 +519,6 @@ impl App {
             return;
         }
 
-        let _ = dirty;
         if cvis && src_w > 0 && src_h > 0 {
             let vp = compute_viewport(win_w, win_h, src_w, src_h, self.fit_to_window);
             let wx = vp.x + ((cx as i64 * vp.w as i64) / src_w as i64) as i32;
@@ -460,29 +527,31 @@ impl App {
         }
 
         if self.toolbar_visible {
-            let bar = UiRect { x: 0, y: 0, w: win_w as i32, h: 34 };
-            fill_rect(buf, win_w, win_h, bar, 0x0016_1B26);
-            draw_border(buf, win_w, win_h, bar, 0x002B_3649);
+            let s = self.ui_scale();
+            let bar_h = 40 * s;
+            fill_rect(buf, win_w, win_h, UiRect { x: 0, y: 0, w: win_w as i32, h: bar_h }, 0x0015_1B24);
+            fill_rect(buf, win_w, win_h, UiRect { x: 0, y: bar_h - s, w: win_w as i32, h: s }, 0x0026_3244);
 
-            let disc_btn = UiRect { x: 10, y: 5, w: 96, h: 24 };
-            fill_rect(buf, win_w, win_h, disc_btn, 0x00B9_1C1C);
-            draw_text(buf, win_w, win_h, disc_btn.x + 8, disc_btn.y + 8, "Disconnect", 0x00FF_FFFF, 1);
+            let disc_btn = UiRect { x: 10 * s, y: 6 * s, w: 104 * s, h: 28 * s };
+            fill_rounded_rect(buf, win_w, win_h, disc_btn, 6 * s, 0x00DC_2626);
+            draw_text(buf, win_w, win_h, disc_btn.x + 12 * s, disc_btn.y + 10 * s, "Disconnect", 0x00FF_FFFF, s);
             self.hit_boxes.push(HitBox { rect: disc_btn, action: HitAction::Disconnect });
 
-            let cmd_btn = UiRect { x: 114, y: 5, w: 124, h: 24 };
-            fill_rect(buf, win_w, win_h, cmd_btn, if self.map_cmd_to_ctrl { 0x001D_4ED8 } else { 0x0033_4155 });
+            let cmd_btn = UiRect { x: 122 * s, y: 6 * s, w: 128 * s, h: 28 * s };
+            fill_rounded_rect(buf, win_w, win_h, cmd_btn, 6 * s, if self.map_cmd_to_ctrl { 0x0025_63EB } else { 0x0033_4155 });
             let cmd_lbl = if self.map_cmd_to_ctrl { "Cmd->Ctrl: ON" } else { "Cmd->Ctrl: OFF" };
-            draw_text(buf, win_w, win_h, cmd_btn.x + 8, cmd_btn.y + 8, cmd_lbl, 0x00FF_FFFF, 1);
+            draw_text(buf, win_w, win_h, cmd_btn.x + 10 * s, cmd_btn.y + 10 * s, cmd_lbl, 0x00FF_FFFF, s);
             self.hit_boxes.push(HitBox { rect: cmd_btn, action: HitAction::ToggleCmdCtrl });
 
-            let fit_btn = UiRect { x: 246, y: 5, w: 68, h: 24 };
-            fill_rect(buf, win_w, win_h, fit_btn, 0x0033_4155);
+            let fit_btn = UiRect { x: 258 * s, y: 6 * s, w: 68 * s, h: 28 * s };
+            fill_rounded_rect(buf, win_w, win_h, fit_btn, 6 * s, 0x0033_4155);
             let fit_lbl = if self.fit_to_window { "Fit" } else { "1:1" };
-            draw_text(buf, win_w, win_h, fit_btn.x + 20, fit_btn.y + 8, fit_lbl, 0x00FF_FFFF, 1);
+            let fx = fit_btn.x + (fit_btn.w - text_width(fit_lbl, s)) / 2;
+            draw_text(buf, win_w, win_h, fx, fit_btn.y + 10 * s, fit_lbl, 0x00FF_FFFF, s);
             self.hit_boxes.push(HitBox { rect: fit_btn, action: HitAction::ToggleFit });
 
             let stats = format!("{hostname} | {src_w}x{src_h} | {fps} fps | {kbps} kbps");
-            draw_text(buf, win_w, win_h, 328, 13, &stats, 0x00CB_D5E1, 1);
+            draw_text(buf, win_w, win_h, 340 * s, 16 * s, &stats, 0x0094_A3B8, s);
         }
     }
 
@@ -549,7 +618,8 @@ impl ApplicationHandler<AppEvent> for App {
         }
         let attrs = Window::default_attributes()
             .with_title("lanbeam")
-            .with_inner_size(LogicalSize::new(680.0, 480.0));
+            .with_inner_size(LogicalSize::new(560.0, 440.0))
+            .with_min_inner_size(LogicalSize::new(460.0, 360.0));
         if let Ok(win) = event_loop.create_window(attrs) {
             let win = Arc::new(win);
             if let Ok(ctx) = Context::new(win.clone())
@@ -568,9 +638,12 @@ impl ApplicationHandler<AppEvent> for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(_) => {
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.force_full_redraw = true;
                 self.request_redraw();
+            }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.modifiers = mods.state();
             }
             WindowEvent::RedrawRequested => self.render(),
             WindowEvent::CursorMoved { position, .. } => {
@@ -579,7 +652,8 @@ impl ApplicationHandler<AppEvent> for App {
                 self.cursor_win_pos = (px, py);
 
                 if self.viewer.is_some() {
-                    let show = if self.toolbar_visible { py <= 36 } else { py <= 6 };
+                    let s = self.ui_scale();
+                    let show = if self.toolbar_visible { py <= 42 * s } else { py <= 8 * s };
                     if show != self.toolbar_visible {
                         self.toolbar_visible = show;
                         self.force_full_redraw = true;
@@ -599,6 +673,14 @@ impl ApplicationHandler<AppEvent> for App {
                         .map(|b| b.action);
                     if next_hover != self.hovered_action {
                         self.hovered_action = next_hover;
+                        if let Some(win) = &self.window {
+                            let cursor = match next_hover {
+                                Some(HitAction::FocusManualInput) => CursorIcon::Text,
+                                Some(_) => CursorIcon::Pointer,
+                                None => CursorIcon::Default,
+                            };
+                            win.set_cursor(cursor);
+                        }
                         self.request_redraw();
                     }
                 }
@@ -655,9 +737,22 @@ impl ApplicationHandler<AppEvent> for App {
                         v.send_key(vk, event.state == ElementState::Pressed);
                     }
                 } else if self.manual_focused && event.state == ElementState::Pressed {
+                    let paste = (self.modifiers.super_key() || self.modifiers.control_key())
+                        && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("v"));
+                    if paste {
+                        if let Some(clip) = read_clipboard_ip() {
+                            self.manual_addr = clip;
+                            self.request_redraw();
+                        }
+                        return;
+                    }
                     match &event.logical_key {
                         Key::Named(NamedKey::Backspace) => {
                             self.manual_addr.pop();
+                            self.request_redraw();
+                        }
+                        Key::Named(NamedKey::Escape) => {
+                            self.manual_addr.clear();
                             self.request_redraw();
                         }
                         Key::Named(NamedKey::Enter) => {
@@ -679,6 +774,24 @@ impl ApplicationHandler<AppEvent> for App {
             }
             _ => {}
         }
+    }
+}
+
+fn read_clipboard_ip() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("pbpaste").output().ok()?;
+        let s: String = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_digit() || *c == '.' || *c == ':')
+            .take(24)
+            .collect();
+        if s.is_empty() { None } else { Some(s) }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
     }
 }
 

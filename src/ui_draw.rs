@@ -23,38 +23,90 @@ pub fn fill_rect(buf: &mut [u32], bw: usize, bh: usize, rect: UiRect, color: u32
         return;
     }
     for y in y0..y1 {
-        let row = &mut buf[y * bw + x0..y * bw + x1];
-        row.fill(color);
+        buf[y * bw + x0..y * bw + x1].fill(color);
     }
 }
 
-pub fn draw_border(buf: &mut [u32], bw: usize, bh: usize, rect: UiRect, color: u32) {
-    fill_rect(buf, bw, bh, UiRect { x: rect.x, y: rect.y, w: rect.w, h: 1 }, color);
-    fill_rect(
-        buf,
-        bw,
-        bh,
-        UiRect {
-            x: rect.x,
-            y: rect.y + rect.h - 1,
-            w: rect.w,
-            h: 1,
-        },
-        color,
-    );
-    fill_rect(buf, bw, bh, UiRect { x: rect.x, y: rect.y, w: 1, h: rect.h }, color);
-    fill_rect(
-        buf,
-        bw,
-        bh,
-        UiRect {
-            x: rect.x + rect.w - 1,
-            y: rect.y,
-            w: 1,
-            h: rect.h,
-        },
-        color,
-    );
+pub fn fill_rounded_rect(
+    buf: &mut [u32],
+    bw: usize,
+    bh: usize,
+    rect: UiRect,
+    radius: i32,
+    color: u32,
+) {
+    let r = radius.min(rect.w / 2).min(rect.h / 2).max(0);
+    if r == 0 {
+        fill_rect(buf, bw, bh, rect, color);
+        return;
+    }
+    let x0 = rect.x.max(0);
+    let y0 = rect.y.max(0);
+    let x1 = (rect.x + rect.w).min(bw as i32);
+    let y1 = (rect.y + rect.h).min(bh as i32);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    let r2 = r * r;
+    for y in y0..y1 {
+        let dy = if y < rect.y + r {
+            (rect.y + r) - y - 1
+        } else if y >= rect.y + rect.h - r {
+            y - (rect.y + rect.h - r)
+        } else {
+            0
+        };
+        let inset = if dy > 0 {
+            let dx = ((r2 - dy * dy).max(0) as f32).sqrt().floor() as i32;
+            (r - dx).max(0)
+        } else {
+            0
+        };
+        let rx0 = (rect.x + inset).max(0) as usize;
+        let rx1 = (rect.x + rect.w - inset).min(bw as i32).max(0) as usize;
+        if rx0 < rx1 {
+            buf[y as usize * bw + rx0..y as usize * bw + rx1].fill(color);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_rounded_border(
+    buf: &mut [u32],
+    bw: usize,
+    bh: usize,
+    rect: UiRect,
+    radius: i32,
+    thickness: i32,
+    border_color: u32,
+    fill_color: u32,
+) {
+    fill_rounded_rect(buf, bw, bh, rect, radius, border_color);
+    let t = thickness.max(1);
+    let inner = UiRect {
+        x: rect.x + t,
+        y: rect.y + t,
+        w: (rect.w - t * 2).max(0),
+        h: (rect.h - t * 2).max(0),
+    };
+    fill_rounded_rect(buf, bw, bh, inner, (radius - t).max(0), fill_color);
+}
+
+pub fn fill_circle(buf: &mut [u32], bw: usize, bh: usize, cx: i32, cy: i32, radius: i32, color: u32) {
+    let r2 = radius * radius;
+    for dy in -radius..=radius {
+        let py = cy + dy;
+        if py < 0 || py >= bh as i32 {
+            continue;
+        }
+        let max_dx = ((r2 - dy * dy).max(0) as f32).sqrt().floor() as i32;
+        let x0 = (cx - max_dx).max(0) as usize;
+        let x1 = (cx + max_dx + 1).min(bw as i32).max(0) as usize;
+        if x0 < x1 {
+            buf[py as usize * bw + x0..py as usize * bw + x1].fill(color);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -91,6 +143,10 @@ pub fn draw_text(
         }
         x += 8 * s;
     }
+}
+
+pub fn text_width(text: &str, scale: i32) -> i32 {
+    text.chars().count() as i32 * 8 * scale.max(1)
 }
 
 pub fn compute_viewport(
