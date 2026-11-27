@@ -273,31 +273,160 @@ pub fn blit_scaled_xrgb(
         return;
     }
 
-    // Precompute horizontal source indices once per frame instead of dividing per pixel.
+    // High-quality separable Catmull-Rom bicubic scaling (fixed-point, 4-row ring cache).
+    // Produces crisp, even font strokes on fractional scale ratios (e.g. 1080p -> 2K/Retina)
+    // instead of jagged nearest-neighbor pixel doubling.
     let vp_w = vp.w as usize;
     let vp_h = vp.h as usize;
-    let x_map: Vec<usize> = (dx0..dx1)
-        .map(|dx| (((dx as i32 - vp.x) as usize * src_w) / vp_w).min(src_w - 1))
+    let out_w = dx1 - dx0;
+    let max_sx = (src_w - 1) as isize;
+    let max_sy = (src_h - 1) as isize;
+
+    let x_taps: Vec<([usize; 4], [i32; 4])> = (dx0..dx1)
+        .map(|dx| {
+            let dst_rel = (dx as i32 - vp.x) as f64;
+            let src_f = ((dst_rel + 0.5) * (src_w as f64) / (vp_w as f64)) - 0.5;
+            let base = src_f.floor() as isize;
+            let t = (src_f - base as f64).clamp(0.0, 1.0);
+            let idx = [
+                (base - 1).clamp(0, max_sx) as usize,
+                base.clamp(0, max_sx) as usize,
+                (base + 1).clamp(0, max_sx) as usize,
+                (base + 2).clamp(0, max_sx) as usize,
+            ];
+            (idx, catmull_rom_weights(t))
+        })
         .collect();
 
-    let mut prev_sy: Option<usize> = None;
-    let mut prev_dy: usize = 0;
+    // 4-slot ring buffer indexed by (sy & 3). Any 4 consecutive source rows map to distinct slots.
+    let mut cache_sy = [usize::MAX; 4];
+    let mut cache_rows: [Vec<u32>; 4] = [
+        vec![0u32; out_w],
+        vec![0u32; out_w],
+        vec![0u32; out_w],
+        vec![0u32; out_w],
+    ];
 
     for dy in dy0..dy1 {
-        let sy = (((dy as i32 - vp.y) as usize * src_h) / vp_h).min(src_h - 1);
+        let dst_rel = (dy as i32 - vp.y) as f64;
+        let src_f = ((dst_rel + 0.5) * (src_h as f64) / (vp_h as f64)) - 0.5;
+        let base = src_f.floor() as isize;
+        let t = (src_f - base as f64).clamp(0.0, 1.0);
+        let ys = [
+            (base - 1).clamp(0, max_sy) as usize,
+            base.clamp(0, max_sy) as usize,
+            (base + 1).clamp(0, max_sy) as usize,
+            (base + 2).clamp(0, max_sy) as usize,
+        ];
+        let wy = catmull_rom_weights(t);
+
+        for &sy in &ys {
+            let slot = sy & 3;
+            if cache_sy[slot] != sy {
+                resample_row_catmull_rom(
+                    &src[sy * src_w..(sy + 1) * src_w],
+                    &x_taps,
+                    &mut cache_rows[slot],
+                );
+                cache_sy[slot] = sy;
+            }
+        }
+
         let dst_start = dy * win_w + dx0;
-        if prev_sy == Some(sy) {
-            let prev_start = prev_dy * win_w + dx0;
-            dst.copy_within(prev_start..prev_start + x_map.len(), dst_start);
+        let dst_row = &mut dst[dst_start..dst_start + out_w];
+        if wy == [0, 256, 0, 0] {
+            dst_row.copy_from_slice(&cache_rows[ys[1] & 3]);
             continue;
         }
-        let src_row = &src[sy * src_w..(sy + 1) * src_w];
-        let dst_row = &mut dst[dst_start..dst_start + x_map.len()];
-        for (d, &sx) in dst_row.iter_mut().zip(x_map.iter()) {
-            *d = src_row[sx];
+
+        let r0 = &cache_rows[ys[0] & 3];
+        let r1 = &cache_rows[ys[1] & 3];
+        let r2 = &cache_rows[ys[2] & 3];
+        let r3 = &cache_rows[ys[3] & 3];
+        let (wy0, wy1, wy2, wy3) = (wy[0], wy[1], wy[2], wy[3]);
+
+        for x in 0..out_w {
+            let p0 = r0[x];
+            let p1 = r1[x];
+            let p2 = r2[x];
+            let p3 = r3[x];
+
+            let r = ((((p0 >> 16) & 0xFF) as i32 * wy0
+                + ((p1 >> 16) & 0xFF) as i32 * wy1
+                + ((p2 >> 16) & 0xFF) as i32 * wy2
+                + ((p3 >> 16) & 0xFF) as i32 * wy3
+                + 128)
+                >> 8)
+                .clamp(0, 255) as u32;
+            let g = ((((p0 >> 8) & 0xFF) as i32 * wy0
+                + ((p1 >> 8) & 0xFF) as i32 * wy1
+                + ((p2 >> 8) & 0xFF) as i32 * wy2
+                + ((p3 >> 8) & 0xFF) as i32 * wy3
+                + 128)
+                >> 8)
+                .clamp(0, 255) as u32;
+            let b = (((p0 & 0xFF) as i32 * wy0
+                + (p1 & 0xFF) as i32 * wy1
+                + (p2 & 0xFF) as i32 * wy2
+                + (p3 & 0xFF) as i32 * wy3
+                + 128)
+                >> 8)
+                .clamp(0, 255) as u32;
+
+            dst_row[x] = (r << 16) | (g << 8) | b;
         }
-        prev_sy = Some(sy);
-        prev_dy = dy;
+    }
+}
+
+#[inline]
+fn catmull_rom_weights(t: f64) -> [i32; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let f0 = -0.5 * t + t2 - 0.5 * t3;
+    let f2 = 0.5 * t + 2.0 * t2 - 1.5 * t3;
+    let f3 = -0.5 * t2 + 0.5 * t3;
+    let w0 = (f0 * 256.0).round() as i32;
+    let w2 = (f2 * 256.0).round() as i32;
+    let w3 = (f3 * 256.0).round() as i32;
+    let w1 = 256 - w0 - w2 - w3;
+    [w0, w1, w2, w3]
+}
+
+#[inline]
+fn resample_row_catmull_rom(src_row: &[u32], x_taps: &[([usize; 4], [i32; 4])], dst_row: &mut [u32]) {
+    for (d, &(ix, wx)) in dst_row.iter_mut().zip(x_taps.iter()) {
+        if wx == [0, 256, 0, 0] {
+            *d = src_row[ix[1]];
+            continue;
+        }
+        let p0 = src_row[ix[0]];
+        let p1 = src_row[ix[1]];
+        let p2 = src_row[ix[2]];
+        let p3 = src_row[ix[3]];
+
+        let r = ((((p0 >> 16) & 0xFF) as i32 * wx[0]
+            + ((p1 >> 16) & 0xFF) as i32 * wx[1]
+            + ((p2 >> 16) & 0xFF) as i32 * wx[2]
+            + ((p3 >> 16) & 0xFF) as i32 * wx[3]
+            + 128)
+            >> 8)
+            .clamp(0, 255) as u32;
+        let g = ((((p0 >> 8) & 0xFF) as i32 * wx[0]
+            + ((p1 >> 8) & 0xFF) as i32 * wx[1]
+            + ((p2 >> 8) & 0xFF) as i32 * wx[2]
+            + ((p3 >> 8) & 0xFF) as i32 * wx[3]
+            + 128)
+            >> 8)
+            .clamp(0, 255) as u32;
+        let b = (((p0 & 0xFF) as i32 * wx[0]
+            + (p1 & 0xFF) as i32 * wx[1]
+            + (p2 & 0xFF) as i32 * wx[2]
+            + (p3 & 0xFF) as i32 * wx[3]
+            + 128)
+            >> 8)
+            .clamp(0, 255) as u32;
+
+        *d = (r << 16) | (g << 8) | b;
     }
 }
 
@@ -429,5 +558,41 @@ fn glyph_8x8(ch: char) -> [u8; 8] {
         '|' => [0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x00],
         '~' => [0x00, 0x00, 0x32, 0x4C, 0x00, 0x00, 0x00, 0x00],
         _ => [0x3E, 0x63, 0x30, 0x18, 0x18, 0x00, 0x18, 0x00],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catmull_rom_preserves_flat_color_and_smooths_edges() {
+        // 1) Flat color stays exact under fractional 1.333x scaling (192x108 -> 256x144).
+        let src_w = 192;
+        let src_h = 108;
+        let win_w = 256;
+        let win_h = 144;
+        let color = 0x001E_84C8;
+        let src = vec![color; src_w * src_h];
+        let mut dst = vec![0u32; win_w * win_h];
+        let vp = compute_viewport(win_w, win_h, src_w, src_h, true);
+        blit_scaled_xrgb(&mut dst, win_w, win_h, &src, src_w, src_h, vp, None);
+        assert!(dst.iter().all(|&p| p == color), "flat color must not drift");
+
+        // 2) Sharp vertical step edge produces smooth intermediate values (not nearest-neighbor).
+        let mut step = vec![0x0010_1010u32; src_w * src_h];
+        for y in 0..src_h {
+            for x in (src_w / 2)..src_w {
+                step[y * src_w + x] = 0x00F0_F0F0;
+            }
+        }
+        let mut dst_step = vec![0u32; win_w * win_h];
+        blit_scaled_xrgb(&mut dst_step, win_w, win_h, &step, src_w, src_h, vp, None);
+        let mid_row = &dst_step[(win_h / 2) * win_w..(win_h / 2 + 1) * win_w];
+        let has_intermediate = mid_row.iter().any(|&p| {
+            let r = (p >> 16) & 0xFF;
+            r > 0x20 && r < 0xE0
+        });
+        assert!(has_intermediate, "expected smooth interpolated transition across step edge");
     }
 }

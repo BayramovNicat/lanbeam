@@ -1,11 +1,13 @@
 use crate::platform::Rect;
 use crate::protocol::{EncodedTile, TileCodec};
-use jpeg_encoder::{ColorType, Encoder};
+use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use zune_jpeg::JpegDecoder;
 
 pub const TILE_SIZE: usize = 64;
-const LZ4_MAX_BYTES: usize = 2800;
-const JPEG_QUALITY: u8 = 78;
+// Keep dense ClearType/anti-aliased text & UI tiles 100% lossless over LAN;
+// only fall back to JPEG for genuinely high-entropy photo/video tiles.
+const LZ4_MAX_BYTES: usize = 6400;
+const JPEG_QUALITY: u8 = 90;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirtyBounds {
@@ -178,9 +180,11 @@ impl TileEncoder {
             });
         }
 
-        // High-entropy tile (video/photo): fall back to JPEG for ~10x smaller LAN payload.
+        // High-entropy tile (video/photo): fall back to 4:4:4 JPEG (no chroma subsampling
+        // so colored UI/text edges stay sharp even when a tile exceeds the LZ4 cutoff).
         self.jpeg_buf.clear();
-        let encoder = Encoder::new(&mut self.jpeg_buf, JPEG_QUALITY);
+        let mut encoder = Encoder::new(&mut self.jpeg_buf, JPEG_QUALITY);
+        encoder.set_sampling_factor(SamplingFactor::F_1_1);
         if encoder
             .encode(&self.rgb_buf, tw as u16, th as u16, ColorType::Rgb)
             .is_ok()
