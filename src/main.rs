@@ -35,6 +35,10 @@ enum AppEvent {
     ViewerFrame,
     DiscoveryUpdate,
     HostStatus,
+    #[cfg(target_os = "windows")]
+    TrayRestore,
+    #[cfg(target_os = "windows")]
+    TrayQuit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +70,8 @@ struct App {
     surface: Option<Surface<Arc<Window>, Arc<Window>>>,
     surface_size: Option<(u32, u32)>,
     occluded: bool,
+    #[cfg(target_os = "windows")]
+    tray_icon: Option<tray_icon::TrayIcon>,
 
     discovery: Option<DiscoveryService>,
     host: Option<HostService>,
@@ -121,6 +127,8 @@ impl App {
             surface: None,
             surface_size: None,
             occluded: false,
+            #[cfg(target_os = "windows")]
+            tray_icon: None,
             discovery: Some(discovery),
             host: None,
             viewer: None,
@@ -244,6 +252,50 @@ impl App {
         if let Some(w) = &self.window {
             w.request_redraw();
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn hide_to_tray(&mut self) {
+        if self.tray_icon.is_none() {
+            let menu = tray_icon::menu::Menu::new();
+            let show_item = tray_icon::menu::MenuItem::with_id("show", "Show LanBeam", true, None);
+            let quit_item = tray_icon::menu::MenuItem::with_id("quit", "Quit", true, None);
+            let _ = menu.append(&show_item);
+            let _ = menu.append(&quit_item);
+
+            let mut builder = tray_icon::TrayIconBuilder::new()
+                .with_tooltip("LanBeam")
+                .with_menu(Box::new(menu))
+                .with_menu_on_left_click(false);
+            if let Ok(icon) = tray_icon::Icon::from_rgba(WINDOW_ICON_RGBA.to_vec(), 64, 64) {
+                builder = builder.with_icon(icon);
+            }
+            self.tray_icon = builder.build().ok();
+        }
+        if let Some(win) = &self.window {
+            win.set_visible(false);
+        }
+        self.occluded = true;
+        if let Some(v) = &self.viewer {
+            v.set_occluded(true);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn restore_from_tray(&mut self) {
+        if let Some(win) = &self.window {
+            win.set_visible(true);
+            win.set_minimized(false);
+            win.focus_window();
+        }
+        self.tray_icon = None;
+        self.occluded = false;
+        if let Some(v) = &self.viewer {
+            v.set_occluded(false);
+        }
+        self.surface_size = None;
+        self.force_full_redraw = true;
+        self.request_redraw();
     }
 
     fn render(&mut self) {
@@ -654,7 +706,21 @@ impl ApplicationHandler<AppEvent> for App {
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
+        let _ = event_loop;
+        #[cfg(target_os = "windows")]
+        match event {
+            AppEvent::TrayRestore => {
+                self.restore_from_tray();
+                return;
+            }
+            AppEvent::TrayQuit => {
+                self.tray_icon = None;
+                event_loop.exit();
+                return;
+            }
+            _ => {}
+        }
         if self.occluded {
             return;
         }
@@ -669,12 +735,20 @@ impl ApplicationHandler<AppEvent> for App {
                     self.request_redraw();
                 }
             }
+            #[cfg(target_os = "windows")]
+            AppEvent::TrayRestore | AppEvent::TrayQuit => {}
         }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                #[cfg(target_os = "windows")]
+                {
+                    self.tray_icon = None;
+                }
+                event_loop.exit();
+            }
             WindowEvent::Occluded(occluded) => {
                 self.occluded = occluded;
                 if let Some(v) = &self.viewer {
@@ -685,7 +759,27 @@ impl ApplicationHandler<AppEvent> for App {
                     self.request_redraw();
                 }
             }
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+            WindowEvent::Resized(size) => {
+                #[cfg(target_os = "windows")]
+                if size.width == 0
+                    && size.height == 0
+                    && self
+                        .window
+                        .as_ref()
+                        .and_then(|w| w.is_minimized())
+                        .unwrap_or(false)
+                {
+                    self.hide_to_tray();
+                    return;
+                }
+                let _ = size;
+                self.surface_size = None;
+                self.force_full_redraw = true;
+                if !self.occluded {
+                    self.request_redraw();
+                }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
                 self.surface_size = None;
                 self.force_full_redraw = true;
                 if !self.occluded {
@@ -868,6 +962,36 @@ fn main() {
     let event_loop = EventLoop::<AppEvent>::with_user_event().build().unwrap();
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
+    #[cfg(target_os = "windows")]
+    {
+        let tray_proxy = proxy.clone();
+        tray_icon::TrayIconEvent::set_event_handler(Some(move |event| match event {
+            tray_icon::TrayIconEvent::Click {
+                button: tray_icon::MouseButton::Left,
+                button_state: tray_icon::MouseButtonState::Up,
+                ..
+            }
+            | tray_icon::TrayIconEvent::DoubleClick {
+                button: tray_icon::MouseButton::Left,
+                ..
+            } => {
+                let _ = tray_proxy.send_event(AppEvent::TrayRestore);
+            }
+            _ => {}
+        }));
+        let menu_proxy = proxy.clone();
+        tray_icon::menu::MenuEvent::set_event_handler(Some(Arc::new(move |event| {
+            match event.id.as_ref() {
+                "show" => {
+                    let _ = menu_proxy.send_event(AppEvent::TrayRestore);
+                }
+                "quit" => {
+                    let _ = menu_proxy.send_event(AppEvent::TrayQuit);
+                }
+                _ => {}
+            }
+        })));
+    }
     let mut app = App::new(proxy, demo_share, port);
     let _ = event_loop.run_app(&mut app);
 }
