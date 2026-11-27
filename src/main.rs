@@ -10,11 +10,15 @@ mod viewer;
 
 use discovery::{DiscoveryService, PeerInfo};
 use host::{HostService, HostStatus};
+use platform::RemoteShortcut;
 use protocol::{MouseBtn, STREAM_PORT};
 use softbuffer::{Context, Surface};
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use ui_draw::{
     UiRect, blit_scaled_xrgb, compute_viewport, draw_cursor_overlay, draw_rounded_border,
@@ -25,7 +29,9 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+#[cfg(target_os = "macos")]
+use winit::platform::macos::EventLoopBuilderExtMacOS;
 use winit::window::{CursorIcon, Icon, Window, WindowId};
 
 const WINDOW_ICON_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
@@ -35,6 +41,8 @@ enum AppEvent {
     ViewerFrame,
     DiscoveryUpdate,
     HostStatus,
+    #[cfg(target_os = "macos")]
+    RemoteShortcut(RemoteShortcut),
     #[cfg(target_os = "windows")]
     TrayRestore,
     #[cfg(target_os = "windows")]
@@ -51,6 +59,7 @@ enum HitAction {
     Disconnect,
     ToggleCmdCtrl,
     ToggleFit,
+    SendWinSnip,
 }
 
 struct HitBox {
@@ -88,6 +97,11 @@ struct App {
     fit_to_window: bool,
     toolbar_visible: bool,
     force_full_redraw: bool,
+    window_focused: bool,
+    held_remote_vks: HashSet<u16>,
+    last_clip_seq: u64,
+    #[cfg(target_os = "macos")]
+    shortcut_tap_active: Arc<AtomicBool>,
     cursor_win_pos: (i32, i32),
     hovered_action: Option<HitAction>,
     hit_boxes: Vec<HitBox>,
@@ -116,6 +130,16 @@ impl App {
             },
         );
 
+        #[cfg(target_os = "macos")]
+        let shortcut_tap_active = {
+            let active = Arc::new(AtomicBool::new(false));
+            let sc_proxy = proxy.clone();
+            platform::start_shortcut_tap(Arc::clone(&active), move |sc| {
+                let _ = sc_proxy.send_event(AppEvent::RemoteShortcut(sc));
+            });
+            active
+        };
+
         Self {
             proxy,
             demo_share,
@@ -141,9 +165,78 @@ impl App {
             fit_to_window: true,
             toolbar_visible: false,
             force_full_redraw: true,
+            window_focused: true,
+            held_remote_vks: HashSet::new(),
+            last_clip_seq: platform::clipboard_change_count(),
+            #[cfg(target_os = "macos")]
+            shortcut_tap_active,
             cursor_win_pos: (0, 0),
             hovered_action: None,
             hit_boxes: Vec::new(),
+        }
+    }
+
+    fn update_shortcut_tap_active(&self) {
+        #[cfg(target_os = "macos")]
+        self.shortcut_tap_active
+            .store(self.viewer.is_some() && self.window_focused, Ordering::Relaxed);
+    }
+
+    fn release_all_remote_keys(&mut self) {
+        if let Some(v) = &self.viewer {
+            for vk in self.held_remote_vks.drain() {
+                v.send_key(vk, false);
+            }
+        } else {
+            self.held_remote_vks.clear();
+        }
+    }
+
+    fn send_remote_shortcut(&mut self, shortcut: RemoteShortcut) {
+        self.release_all_remote_keys();
+        let Some(v) = &self.viewer else {
+            return;
+        };
+        match shortcut {
+            RemoteShortcut::WinSnip => {
+                // Win + Shift + S (Windows 10/11 Snipping Tool)
+                v.send_key(0x5B, true);
+                v.send_key(0xA0, true);
+                v.send_key(0x53, true);
+                v.send_key(0x53, false);
+                v.send_key(0xA0, false);
+                v.send_key(0x5B, false);
+            }
+            RemoteShortcut::PrintScreen => {
+                // PrintScreen (VK_SNAPSHOT)
+                v.send_key(0x2C, true);
+                v.send_key(0x2C, false);
+            }
+        }
+    }
+
+    fn sync_local_clipboard_to_remote(&mut self, force: bool) {
+        let Some(v) = &self.viewer else {
+            return;
+        };
+        let seq = platform::clipboard_change_count();
+        if !force && (seq == 0 || seq == self.last_clip_seq) {
+            return;
+        }
+        self.last_clip_seq = seq;
+        if let Some(payload) = platform::read_clipboard() {
+            v.send_clipboard(payload.format, payload.data);
+        }
+    }
+
+    fn apply_incoming_clipboard(&mut self) {
+        let pending = self.viewer.as_ref().and_then(|v| {
+            v.fb.lock().ok().and_then(|mut fb| fb.pending_clipboard.take())
+        });
+        if let Some(payload) = pending
+            && platform::write_clipboard(&payload)
+        {
+            self.last_clip_seq = platform::clipboard_change_count();
         }
     }
 
@@ -190,6 +283,7 @@ impl App {
     }
 
     fn connect_to(&mut self, addr: SocketAddr) {
+        self.release_all_remote_keys();
         self.viewer = None;
         self.status_error = None;
         let wake = self.proxy.clone();
@@ -205,18 +299,23 @@ impl App {
                 self.viewer = Some(session);
                 self.toolbar_visible = false;
                 self.force_full_redraw = true;
+                self.update_shortcut_tap_active();
+                self.sync_local_clipboard_to_remote(true);
             }
             Err(e) => {
                 self.status_error = Some(format!("Connect failed ({addr}): {e}"));
+                self.update_shortcut_tap_active();
             }
         }
         self.request_redraw();
     }
 
     fn disconnect_viewer(&mut self) {
+        self.release_all_remote_keys();
         self.viewer = None;
         self.toolbar_visible = false;
         self.force_full_redraw = true;
+        self.update_shortcut_tap_active();
         if let Some(win) = &self.window {
             win.set_title("LanBeam");
             win.set_cursor(CursorIcon::Default);
@@ -622,8 +721,14 @@ impl App {
             draw_text(buf, win_w, win_h, fx, fit_btn.y + 10 * s, fit_lbl, 0x00FF_FFFF, s);
             self.hit_boxes.push(HitBox { rect: fit_btn, action: HitAction::ToggleFit });
 
+            let snip_btn = UiRect { x: 334 * s, y: bar_y + 6 * s, w: 64 * s, h: 28 * s };
+            fill_rounded_rect(buf, win_w, win_h, snip_btn, 6 * s, 0x0033_4155);
+            let sx = snip_btn.x + (snip_btn.w - text_width("Snip", s)) / 2;
+            draw_text(buf, win_w, win_h, sx, snip_btn.y + 10 * s, "Snip", 0x00FF_FFFF, s);
+            self.hit_boxes.push(HitBox { rect: snip_btn, action: HitAction::SendWinSnip });
+
             let stats = format!("{hostname} | {src_w}x{src_h} | {fps} fps | {kbps} kbps");
-            draw_text(buf, win_w, win_h, 340 * s, bar_y + 16 * s, &stats, 0x0094_A3B8, s);
+            draw_text(buf, win_w, win_h, 412 * s, bar_y + 16 * s, &stats, 0x0094_A3B8, s);
         }
     }
 
@@ -670,6 +775,7 @@ impl App {
             HitAction::ConnectManual => self.connect_manual(),
             HitAction::Disconnect => self.disconnect_viewer(),
             HitAction::ToggleCmdCtrl => {
+                self.release_all_remote_keys();
                 self.map_cmd_to_ctrl = !self.map_cmd_to_ctrl;
                 self.force_full_redraw = true;
                 self.request_redraw();
@@ -677,6 +783,12 @@ impl App {
             HitAction::ToggleFit => {
                 self.fit_to_window = !self.fit_to_window;
                 self.force_full_redraw = true;
+                self.request_redraw();
+            }
+            HitAction::SendWinSnip => {
+                self.toolbar_visible = false;
+                self.force_full_redraw = true;
+                self.send_remote_shortcut(RemoteShortcut::WinSnip);
                 self.request_redraw();
             }
         }
@@ -721,6 +833,16 @@ impl ApplicationHandler<AppEvent> for App {
             }
             _ => {}
         }
+        #[cfg(target_os = "macos")]
+        if let AppEvent::RemoteShortcut(sc) = event {
+            if self.viewer.is_some() && self.window_focused {
+                self.send_remote_shortcut(sc);
+            }
+            return;
+        }
+        if matches!(event, AppEvent::ViewerFrame) {
+            self.apply_incoming_clipboard();
+        }
         if self.occluded {
             return;
         }
@@ -735,6 +857,8 @@ impl ApplicationHandler<AppEvent> for App {
                     self.request_redraw();
                 }
             }
+            #[cfg(target_os = "macos")]
+            AppEvent::RemoteShortcut(_) => {}
             #[cfg(target_os = "windows")]
             AppEvent::TrayRestore | AppEvent::TrayQuit => {}
         }
@@ -788,6 +912,15 @@ impl ApplicationHandler<AppEvent> for App {
             }
             WindowEvent::ModifiersChanged(mods) => {
                 self.modifiers = mods.state();
+            }
+            WindowEvent::Focused(focused) => {
+                self.window_focused = focused;
+                self.update_shortcut_tap_active();
+                if !focused {
+                    self.release_all_remote_keys();
+                } else if self.viewer.is_some() {
+                    self.sync_local_clipboard_to_remote(false);
+                }
             }
             WindowEvent::RedrawRequested => self.render(),
             WindowEvent::CursorMoved { position, .. } => {
@@ -883,13 +1016,56 @@ impl ApplicationHandler<AppEvent> for App {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if self.viewer.is_some() {
-                    if let PhysicalKey::Code(code) = event.physical_key
-                        && let Some(vk) = platform::keycode_to_vk(code, self.map_cmd_to_ctrl)
-                        && let Some(v) = &self.viewer
-                    {
-                        v.send_key(vk, event.state == ElementState::Pressed);
+                    if let PhysicalKey::Code(code) = event.physical_key {
+                        let pressed = event.state == ElementState::Pressed;
+                        // Fallback shortcut translation if macOS system screenshot shortcuts are disabled.
+                        if pressed
+                            && self.modifiers.super_key()
+                            && self.modifiers.shift_key()
+                            && !self.modifiers.control_key()
+                            && !self.modifiers.alt_key()
+                        {
+                            match code {
+                                KeyCode::Digit4 => {
+                                    self.send_remote_shortcut(RemoteShortcut::WinSnip);
+                                    return;
+                                }
+                                KeyCode::Digit3 => {
+                                    self.send_remote_shortcut(RemoteShortcut::PrintScreen);
+                                    return;
+                                }
+                                _ => {}
+                            }
+                        }
+                        // Ensure Mac clipboard (text or image) is pushed to Windows right before Ctrl+V.
+                        if pressed
+                            && code == KeyCode::KeyV
+                            && (self.modifiers.super_key() || self.modifiers.control_key())
+                        {
+                            self.sync_local_clipboard_to_remote(false);
+                        }
+                        if let Some(vk) = platform::keycode_to_vk(code, self.map_cmd_to_ctrl) {
+                            if pressed {
+                                self.held_remote_vks.insert(vk);
+                            } else {
+                                self.held_remote_vks.remove(&vk);
+                            }
+                            if let Some(v) = &self.viewer {
+                                v.send_key(vk, pressed);
+                            }
+                        }
                     }
-                } else if self.manual_focused && event.state == ElementState::Pressed {
+                } else if event.state == ElementState::Pressed {
+                    #[cfg(target_os = "macos")]
+                    if self.modifiers.super_key()
+                        && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("q"))
+                    {
+                        event_loop.exit();
+                        return;
+                    }
+                    if !self.manual_focused {
+                        return;
+                    }
                     let paste = (self.modifiers.super_key() || self.modifiers.control_key())
                         && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("v"));
                     if paste {
@@ -959,7 +1135,10 @@ fn main() {
         port = p;
     }
 
-    let event_loop = EventLoop::<AppEvent>::with_user_event().build().unwrap();
+    let mut event_loop_builder = EventLoop::<AppEvent>::with_user_event();
+    #[cfg(target_os = "macos")]
+    event_loop_builder.with_default_menu(false);
+    let event_loop = event_loop_builder.build().unwrap();
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
     #[cfg(target_os = "windows")]

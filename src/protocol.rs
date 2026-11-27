@@ -75,6 +75,29 @@ impl MouseBtn {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ClipboardFormat {
+    Text = 0,
+    /// Payload: width (u32 le) + height (u32 le) + lz4_flex::compress_prepend_size(top-down BGRA)
+    ImageBgraLz4 = 1,
+}
+
+impl ClipboardFormat {
+    pub fn from_u8(v: u8) -> io::Result<Self> {
+        match v {
+            0 => Ok(Self::Text),
+            1 => Ok(Self::ImageBgraLz4),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown clipboard format: {v}"),
+            )),
+        }
+    }
+}
+
+pub const MAX_CLIPBOARD_BYTES: usize = 24 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerMsg {
     Hello {
@@ -91,6 +114,10 @@ pub enum ServerMsg {
         cursor_visible: bool,
         tiles: Vec<EncodedTile>,
     },
+    ClipboardSet {
+        format: ClipboardFormat,
+        data: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +128,10 @@ pub enum ClientMsg {
     MouseButton { button: MouseBtn, pressed: bool },
     MouseWheel { delta_x: i16, delta_y: i16 },
     KeyEvent { vk: u16, pressed: bool },
+    ClipboardSet {
+        format: ClipboardFormat,
+        data: Vec<u8>,
+    },
 }
 
 pub fn encode_probe() -> [u8; 4] {
@@ -189,6 +220,12 @@ pub fn write_server_msg<W: Write>(w: &mut W, msg: &ServerMsg, scratch: &mut Vec<
                 scratch.extend_from_slice(&tile.data);
             }
         }
+        ServerMsg::ClipboardSet { format, data } => {
+            scratch.push(0x03);
+            scratch.push(*format as u8);
+            scratch.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            scratch.extend_from_slice(data);
+        }
     }
     let payload_len = (scratch.len() - 4) as u32;
     scratch[..4].copy_from_slice(&payload_len.to_le_bytes());
@@ -245,6 +282,18 @@ pub fn read_server_msg<R: Read>(r: &mut R, scratch: &mut Vec<u8>) -> io::Result<
                 tiles,
             })
         }
+        0x03 => {
+            let format = ClipboardFormat::from_u8(cur.read_u8()?)?;
+            let data_len = cur.read_u32()? as usize;
+            if data_len > MAX_CLIPBOARD_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("clipboard payload too large: {data_len}"),
+                ));
+            }
+            let data = cur.read_bytes(data_len)?.to_vec();
+            Ok(ServerMsg::ClipboardSet { format, data })
+        }
         other => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unknown server msg tag: {other}"),
@@ -284,6 +333,12 @@ pub fn write_client_msg<W: Write>(w: &mut W, msg: &ClientMsg, scratch: &mut Vec<
             scratch.extend_from_slice(&vk.to_le_bytes());
             scratch.push(u8::from(*pressed));
         }
+        ClientMsg::ClipboardSet { format, data } => {
+            scratch.push(0x16);
+            scratch.push(*format as u8);
+            scratch.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            scratch.extend_from_slice(data);
+        }
     }
     let payload_len = (scratch.len() - 4) as u32;
     scratch[..4].copy_from_slice(&payload_len.to_le_bytes());
@@ -316,6 +371,18 @@ pub fn read_client_msg<R: Read>(r: &mut R, scratch: &mut Vec<u8>) -> io::Result<
             vk: cur.read_u16()?,
             pressed: cur.read_u8()? != 0,
         }),
+        0x16 => {
+            let format = ClipboardFormat::from_u8(cur.read_u8()?)?;
+            let data_len = cur.read_u32()? as usize;
+            if data_len > MAX_CLIPBOARD_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("clipboard payload too large: {data_len}"),
+                ));
+            }
+            let data = cur.read_bytes(data_len)?.to_vec();
+            Ok(ClientMsg::ClipboardSet { format, data })
+        }
         other => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unknown client msg tag: {other}"),
@@ -377,6 +444,45 @@ impl<'a> CursorReader<'a> {
     }
 }
 
+pub fn encode_clipboard_image(width: u32, height: u32, bgra: &[u8]) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return None;
+    }
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if bgra.len() != expected {
+        return None;
+    }
+    let compressed = lz4_flex::compress_prepend_size(bgra);
+    if 8 + compressed.len() > MAX_CLIPBOARD_BYTES {
+        return None;
+    }
+    let mut out = Vec::with_capacity(8 + compressed.len());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&compressed);
+    Some(out)
+}
+
+pub fn decode_clipboard_image(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if data.len() < 12 {
+        return None;
+    }
+    let width = u32::from_le_bytes(data[0..4].try_into().ok()?);
+    let height = u32::from_le_bytes(data[4..8].try_into().ok()?);
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return None;
+    }
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if expected > 128 * 1024 * 1024 {
+        return None;
+    }
+    let bgra = lz4_flex::decompress_size_prepended(&data[8..]).ok()?;
+    if bgra.len() != expected {
+        return None;
+    }
+    Some((width, height, bgra))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,6 +527,10 @@ mod tests {
                     data: vec![1, 2, 3, 4, 5],
                 }],
             },
+            ServerMsg::ClipboardSet {
+                format: ClipboardFormat::Text,
+                data: b"hello from win".to_vec(),
+            },
         ];
         for m in &srv_msgs {
             write_server_msg(&mut buf, m, &mut scratch).unwrap();
@@ -448,6 +558,10 @@ mod tests {
             ClientMsg::KeyEvent {
                 vk: 0x41,
                 pressed: false,
+            },
+            ClientMsg::ClipboardSet {
+                format: ClipboardFormat::ImageBgraLz4,
+                data: encode_clipboard_image(2, 2, &[0xAA; 16]).unwrap(),
             },
         ];
         for m in &cli_msgs {

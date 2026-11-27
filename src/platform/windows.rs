@@ -1,9 +1,11 @@
-use crate::platform::{CapturedFrame, InputInjector, Rect, ScreenCapturer};
-use crate::protocol::MouseBtn;
+use crate::platform::{CapturedFrame, ClipboardPayload, InputInjector, Rect, ScreenCapturer};
+use crate::protocol::{
+    ClipboardFormat, MAX_CLIPBOARD_BYTES, MouseBtn, decode_clipboard_image, encode_clipboard_image,
+};
 use std::collections::HashSet;
 use std::io;
 use std::mem::{size_of, zeroed};
-use windows::Win32::Foundation::{HMODULE, RECT};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -16,19 +18,27 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HDC, ReleaseDC, SRCCOPY, SelectObject,
+    BI_BITFIELDS, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap,
+    CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HDC, ReleaseDC,
+    SRCCOPY, SelectObject,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE,
-    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
-    MapVirtualKeyW, SendInput, VIRTUAL_KEY,
+    KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyW, SendInput,
+    VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
@@ -600,15 +610,20 @@ impl InputInjector for WindowsInputInjector {
 
 fn send_vk(vk: u16, pressed: bool) {
     unsafe {
-        let scan = MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16;
+        // Send virtual-key code directly (without KEYEVENTF_SCANCODE) so shortcuts like
+        // Ctrl+A / Ctrl+C / Ctrl+V / Win+Shift+S work reliably across keyboard layouts,
+        // while still populating wScan for apps that inspect hardware scan codes.
+        let scan = if vk == 0x2C {
+            // MapVirtualKeyW(VK_SNAPSHOT) returns 0x54 (SysRq); extended 0x37 is PrintScreen.
+            0x37
+        } else {
+            MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16
+        };
         let mut flags = if pressed {
             Default::default()
         } else {
             KEYEVENTF_KEYUP
         };
-        if scan != 0 {
-            flags |= KEYEVENTF_SCANCODE;
-        }
         if is_extended_vk(vk) {
             flags |= KEYEVENTF_EXTENDEDKEY;
         }
@@ -625,6 +640,237 @@ fn send_vk(vk: u16, pressed: bool) {
             },
         };
         SendInput(&[input], size_of::<INPUT>() as i32);
+    }
+}
+
+const CF_DIB: u32 = 8;
+const CF_UNICODETEXT: u32 = 13;
+
+pub fn clipboard_change_count() -> u64 {
+    unsafe { GetClipboardSequenceNumber() as u64 }
+}
+
+pub fn read_clipboard() -> Option<ClipboardPayload> {
+    unsafe {
+        let has_dib = IsClipboardFormatAvailable(CF_DIB).is_ok();
+        let has_text = IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok();
+        if !has_dib && !has_text {
+            return None;
+        }
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let result = if has_dib {
+            read_dib_locked().or_else(|| if has_text { read_text_locked() } else { None })
+        } else {
+            read_text_locked()
+        };
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+unsafe fn read_text_locked() -> Option<ClipboardPayload> {
+    let handle = unsafe { GetClipboardData(CF_UNICODETEXT).ok()? };
+    let hmem = HGLOBAL(handle.0);
+    let size = unsafe { GlobalSize(hmem) };
+    if size < 2 || size > MAX_CLIPBOARD_BYTES * 2 {
+        return None;
+    }
+    let ptr = unsafe { GlobalLock(hmem) } as *const u16;
+    if ptr.is_null() {
+        return None;
+    }
+    let max_u16 = size / 2;
+    let slice = unsafe { std::slice::from_raw_parts(ptr, max_u16) };
+    let len = slice.iter().position(|&c| c == 0).unwrap_or(max_u16);
+    let text = String::from_utf16_lossy(&slice[..len]);
+    let _ = unsafe { GlobalUnlock(hmem) };
+    let bytes = text.into_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_CLIPBOARD_BYTES {
+        return None;
+    }
+    Some(ClipboardPayload {
+        format: ClipboardFormat::Text,
+        data: bytes,
+    })
+}
+
+unsafe fn read_dib_locked() -> Option<ClipboardPayload> {
+    let handle = unsafe { GetClipboardData(CF_DIB).ok()? };
+    let hmem = HGLOBAL(handle.0);
+    let size = unsafe { GlobalSize(hmem) };
+    if size < size_of::<BITMAPINFOHEADER>() {
+        return None;
+    }
+    let ptr = unsafe { GlobalLock(hmem) } as *const u8;
+    if ptr.is_null() {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, size) };
+    let mut hdr: BITMAPINFOHEADER = unsafe { zeroed() };
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            &mut hdr as *mut BITMAPINFOHEADER as *mut u8,
+            size_of::<BITMAPINFOHEADER>(),
+        );
+    }
+
+    let width = hdr.biWidth;
+    let height = hdr.biHeight.abs();
+    let bottom_up = hdr.biHeight > 0;
+    let bpp = hdr.biBitCount;
+    let comp = hdr.biCompression;
+    let hdr_size = hdr.biSize as usize;
+
+    let out = if width > 0
+        && height > 0
+        && width <= 8192
+        && height <= 8192
+        && (bpp == 32 || bpp == 24)
+        && (comp == BI_RGB.0 || comp == BI_BITFIELDS.0)
+        && hdr_size >= size_of::<BITMAPINFOHEADER>()
+    {
+        let mask_extra = if hdr_size == size_of::<BITMAPINFOHEADER>() && comp == BI_BITFIELDS.0 {
+            12usize
+        } else {
+            0usize
+        };
+        let pixel_off = hdr_size + mask_extra;
+        let w = width as usize;
+        let h = height as usize;
+        let src_stride = if bpp == 32 { w * 4 } else { (w * 3 + 3) & !3 };
+        let needed = pixel_off.saturating_add(src_stride.saturating_mul(h));
+        if needed <= bytes.len() {
+            let pixels = &bytes[pixel_off..];
+            let mut bgra = vec![0u8; w * h * 4];
+            let mut any_nonzero_alpha = false;
+            for dst_y in 0..h {
+                let src_y = if bottom_up { h - 1 - dst_y } else { dst_y };
+                let src_row = &pixels[src_y * src_stride..src_y * src_stride + src_stride];
+                let dst_row = &mut bgra[dst_y * w * 4..(dst_y + 1) * w * 4];
+                if bpp == 32 {
+                    dst_row.copy_from_slice(&src_row[..w * 4]);
+                    if !any_nonzero_alpha {
+                        any_nonzero_alpha = dst_row.as_chunks::<4>().0.iter().any(|p| p[3] != 0);
+                    }
+                } else {
+                    any_nonzero_alpha = true;
+                    for x in 0..w {
+                        dst_row[x * 4] = src_row[x * 3];
+                        dst_row[x * 4 + 1] = src_row[x * 3 + 1];
+                        dst_row[x * 4 + 2] = src_row[x * 3 + 2];
+                        dst_row[x * 4 + 3] = 255;
+                    }
+                }
+            }
+            // Many Windows apps (e.g. Paint) leave alpha=0 in 32-bit CF_DIB.
+            if bpp == 32 && !any_nonzero_alpha {
+                for p in bgra.as_chunks_mut::<4>().0 {
+                    p[3] = 255;
+                }
+            }
+            encode_clipboard_image(width as u32, height as u32, &bgra).map(|data| ClipboardPayload {
+                format: ClipboardFormat::ImageBgraLz4,
+                data,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let _ = unsafe { GlobalUnlock(hmem) };
+    out
+}
+
+pub fn write_clipboard(payload: &ClipboardPayload) -> bool {
+    match payload.format {
+        ClipboardFormat::Text => {
+            let Ok(text) = std::str::from_utf8(&payload.data) else {
+                return false;
+            };
+            let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let byte_len = utf16.len() * 2;
+            unsafe {
+                if OpenClipboard(None).is_err() {
+                    return false;
+                }
+                let _ = EmptyClipboard();
+                let ok = if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) {
+                    let dst = GlobalLock(hmem) as *mut u16;
+                    if !dst.is_null() {
+                        std::ptr::copy_nonoverlapping(utf16.as_ptr(), dst, utf16.len());
+                        let _ = GlobalUnlock(hmem);
+                        SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0))).is_ok()
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                let _ = CloseClipboard();
+                ok
+            }
+        }
+        ClipboardFormat::ImageBgraLz4 => {
+            let Some((w, h, bgra)) = decode_clipboard_image(&payload.data) else {
+                return false;
+            };
+            let w_usize = w as usize;
+            let h_usize = h as usize;
+            let hdr_size = size_of::<BITMAPINFOHEADER>();
+            let pixel_bytes = w_usize * h_usize * 4;
+            let total = hdr_size + pixel_bytes;
+
+            let hdr = BITMAPINFOHEADER {
+                biSize: hdr_size as u32,
+                biWidth: w as i32,
+                biHeight: h as i32, // bottom-up DIB for maximum Windows app compatibility
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                biSizeImage: pixel_bytes as u32,
+                ..unsafe { zeroed() }
+            };
+
+            unsafe {
+                if OpenClipboard(None).is_err() {
+                    return false;
+                }
+                let _ = EmptyClipboard();
+                let ok = if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, total) {
+                    let dst = GlobalLock(hmem) as *mut u8;
+                    if !dst.is_null() {
+                        std::ptr::copy_nonoverlapping(
+                            &hdr as *const BITMAPINFOHEADER as *const u8,
+                            dst,
+                            hdr_size,
+                        );
+                        let row_bytes = w_usize * 4;
+                        let px_dst = dst.add(hdr_size);
+                        for y in 0..h_usize {
+                            let src_off = (h_usize - 1 - y) * row_bytes;
+                            std::ptr::copy_nonoverlapping(
+                                bgra.as_ptr().add(src_off),
+                                px_dst.add(y * row_bytes),
+                                row_bytes,
+                            );
+                        }
+                        let _ = GlobalUnlock(hmem);
+                        SetClipboardData(CF_DIB, Some(HANDLE(hmem.0))).is_ok()
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                let _ = CloseClipboard();
+                ok
+            }
+        }
     }
 }
 

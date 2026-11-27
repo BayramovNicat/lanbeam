@@ -1,6 +1,8 @@
 use crate::codec::{DirtyBounds, TileDecoder};
+use crate::platform::ClipboardPayload;
 use crate::protocol::{
-    ClientMsg, MouseBtn, PROTOCOL_VERSION, ServerMsg, read_server_msg, write_client_msg,
+    ClientMsg, ClipboardFormat, MouseBtn, PROTOCOL_VERSION, ServerMsg, read_server_msg,
+    write_client_msg,
 };
 use std::io;
 use std::net::{SocketAddr, TcpStream};
@@ -24,6 +26,7 @@ pub struct SharedFrameBuffer {
     pub connected: bool,
     pub error: Option<String>,
     pub hostname: String,
+    pub pending_clipboard: Option<ClipboardPayload>,
 }
 
 pub struct ViewerSession {
@@ -86,6 +89,7 @@ impl ViewerSession {
             connected: true,
             error: None,
             hostname,
+            pending_clipboard: None,
         }));
 
         let (tx, rx) = mpsc::sync_channel::<ClientMsg>(256);
@@ -198,6 +202,12 @@ impl ViewerSession {
                                 on_frame();
                             }
                         }
+                        Ok(ServerMsg::ClipboardSet { format, data }) => {
+                            if let Ok(mut guard) = r_fb.lock() {
+                                guard.pending_clipboard = Some(ClipboardPayload { format, data });
+                            }
+                            on_frame();
+                        }
                         Ok(ServerMsg::Hello { .. }) => {}
                         Err(e)
                             if e.kind() == io::ErrorKind::WouldBlock
@@ -259,6 +269,10 @@ impl ViewerSession {
 
     pub fn send_key(&self, vk: u16, pressed: bool) {
         let _ = self.tx.try_send(ClientMsg::KeyEvent { vk, pressed });
+    }
+
+    pub fn send_clipboard(&self, format: ClipboardFormat, data: Vec<u8>) {
+        let _ = self.tx.try_send(ClientMsg::ClipboardSet { format, data });
     }
 }
 

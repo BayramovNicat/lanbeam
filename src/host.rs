@@ -1,11 +1,11 @@
 use crate::codec::TileEncoder;
-use crate::platform::{InputInjector, ScreenCapturer};
+use crate::platform::{self, ClipboardPayload, InputInjector, ScreenCapturer};
 use crate::protocol::{
     ClientMsg, ServerMsg, read_client_msg, write_server_msg,
 };
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -181,11 +181,13 @@ fn run_host_session<C, I, F>(
     let session_stop = Arc::new(AtomicBool::new(false));
     let acked_frame = Arc::new(AtomicU32::new(0));
     let screen_dims = Arc::new(AtomicU32::new(((init_w as u32) << 16) | (init_h as u32)));
+    let last_clip_seq = Arc::new(AtomicU64::new(platform::clipboard_change_count()));
 
     let r_stop = Arc::clone(&session_stop);
     let r_global = Arc::clone(global_stop);
     let r_ack = Arc::clone(&acked_frame);
     let r_dims = Arc::clone(&screen_dims);
+    let r_clip_seq = Arc::clone(&last_clip_seq);
     let mut injector = injector_factory();
 
     let input_thread = thread::Builder::new()
@@ -212,6 +214,12 @@ fn run_host_session<C, I, F>(
                     Ok(ClientMsg::KeyEvent { vk, pressed }) => {
                         injector.key_event(vk, pressed);
                     }
+                    Ok(ClientMsg::ClipboardSet { format, data }) => {
+                        let payload = ClipboardPayload { format, data };
+                        if platform::write_clipboard(&payload) {
+                            r_clip_seq.store(platform::clipboard_change_count(), Ordering::Relaxed);
+                        }
+                    }
                     Ok(ClientMsg::Hello { .. }) => {}
                     Err(e)
                         if e.kind() == io::ErrorKind::WouldBlock
@@ -232,10 +240,27 @@ fn run_host_session<C, I, F>(
     let mut last_cursor = (0u16, 0u16, false);
     let mut last_sent = Instant::now();
     let mut stats_timer = Instant::now();
+    let mut clip_poll_timer = Instant::now();
     let mut frames_in_sec: u16 = 0;
     let mut bytes_in_sec: u64 = 0;
 
     while !session_stop.load(Ordering::Relaxed) && !global_stop.load(Ordering::Relaxed) {
+        if clip_poll_timer.elapsed() >= Duration::from_millis(300) {
+            clip_poll_timer = Instant::now();
+            let seq = platform::clipboard_change_count();
+            if seq != 0 && seq != last_clip_seq.load(Ordering::Relaxed) {
+                last_clip_seq.store(seq, Ordering::Relaxed);
+                if let Some(payload) = platform::read_clipboard() {
+                    let msg = ServerMsg::ClipboardSet {
+                        format: payload.format,
+                        data: payload.data,
+                    };
+                    if write_server_msg(&mut stream, &msg, &mut w_scratch).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
         // Bounded 2-frame in-flight window prevents Wi-Fi TCP bufferbloat.
         let acked = acked_frame.load(Ordering::Relaxed);
         if frame_id.saturating_sub(acked) > 2 {

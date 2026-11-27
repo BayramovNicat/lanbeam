@@ -19,6 +19,11 @@ jpeg-encoder = "0.6"
 zune-jpeg = "0.4"
 socket2 = { version = "0.5", features = ["all"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSDictionary", "NSString", "NSGeometry"] }
+objc2-app-kit = { version = "0.3", features = ["NSPasteboard", "NSImage", "NSBitmapImageRep", "NSImageRep", "NSGraphics"] }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 tray-icon = "0.27"
 windows = { version = "0.61", features = [
@@ -28,6 +33,8 @@ windows = { version = "0.61", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
     "Win32_System_SystemInformation",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",

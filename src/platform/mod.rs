@@ -1,13 +1,30 @@
 #[cfg(target_os = "windows")]
 pub mod windows;
 
+#[cfg(target_os = "macos")]
+pub mod macos;
+
 #[cfg(not(target_os = "windows"))]
 pub mod other;
 
-use crate::protocol::MouseBtn;
+use crate::protocol::{ClipboardFormat, MouseBtn};
 use std::io;
 use std::net::{Ipv4Addr, UdpSocket};
 use winit::keyboard::KeyCode;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardPayload {
+    pub format: ClipboardFormat,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteShortcut {
+    /// Windows Snipping Tool (Win+Shift+S), mapped from macOS Cmd+Shift+4
+    WinSnip,
+    /// Windows PrintScreen, mapped from macOS Cmd+Shift+3
+    PrintScreen,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
@@ -44,6 +61,60 @@ pub trait InputInjector: Send {
 pub fn init_process() {
     #[cfg(target_os = "windows")]
     windows::init_dpi_awareness();
+}
+
+pub fn clipboard_change_count() -> u64 {
+    #[cfg(target_os = "windows")]
+    {
+        windows::clipboard_change_count()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::clipboard_change_count()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        0
+    }
+}
+
+pub fn read_clipboard() -> Option<ClipboardPayload> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::read_clipboard()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::read_clipboard()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+pub fn write_clipboard(payload: &ClipboardPayload) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::write_clipboard(payload)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::write_clipboard(payload)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = payload;
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn start_shortcut_tap<F>(active: std::sync::Arc<std::sync::atomic::AtomicBool>, on_shortcut: F)
+where
+    F: Fn(RemoteShortcut) + Send + 'static,
+{
+    macos::start_shortcut_tap(active, on_shortcut);
 }
 
 pub fn can_share_screen(demo_share: bool) -> bool {
