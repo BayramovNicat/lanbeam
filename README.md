@@ -51,7 +51,7 @@ open dist/LanBeam.app
 ```
 
 1. Your Windows PC appears automatically under **Discovered Devices** — click it to connect.
-2. Move your cursor to the **top edge** of the viewer window to reveal the toolbar:
+2. Move your cursor to the **bottom edge** of the viewer window to reveal the toolbar:
    - **Disconnect**
    - **Cmd->Ctrl** toggle (maps macOS `Cmd` to Windows `Ctrl`)
    - **Fit / 1:1** scaling toggle

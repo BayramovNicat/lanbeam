@@ -529,21 +529,22 @@ impl App {
         if self.toolbar_visible {
             let s = self.ui_scale();
             let bar_h = 40 * s;
-            fill_rect(buf, win_w, win_h, UiRect { x: 0, y: 0, w: win_w as i32, h: bar_h }, 0x0015_1B24);
-            fill_rect(buf, win_w, win_h, UiRect { x: 0, y: bar_h - s, w: win_w as i32, h: s }, 0x0026_3244);
+            let bar_y = (win_h as i32 - bar_h).max(0);
+            fill_rect(buf, win_w, win_h, UiRect { x: 0, y: bar_y, w: win_w as i32, h: bar_h }, 0x0015_1B24);
+            fill_rect(buf, win_w, win_h, UiRect { x: 0, y: bar_y, w: win_w as i32, h: s }, 0x0026_3244);
 
-            let disc_btn = UiRect { x: 10 * s, y: 6 * s, w: 104 * s, h: 28 * s };
+            let disc_btn = UiRect { x: 10 * s, y: bar_y + 6 * s, w: 104 * s, h: 28 * s };
             fill_rounded_rect(buf, win_w, win_h, disc_btn, 6 * s, 0x00DC_2626);
             draw_text(buf, win_w, win_h, disc_btn.x + 12 * s, disc_btn.y + 10 * s, "Disconnect", 0x00FF_FFFF, s);
             self.hit_boxes.push(HitBox { rect: disc_btn, action: HitAction::Disconnect });
 
-            let cmd_btn = UiRect { x: 122 * s, y: 6 * s, w: 128 * s, h: 28 * s };
+            let cmd_btn = UiRect { x: 122 * s, y: bar_y + 6 * s, w: 128 * s, h: 28 * s };
             fill_rounded_rect(buf, win_w, win_h, cmd_btn, 6 * s, if self.map_cmd_to_ctrl { 0x0025_63EB } else { 0x0033_4155 });
             let cmd_lbl = if self.map_cmd_to_ctrl { "Cmd->Ctrl: ON" } else { "Cmd->Ctrl: OFF" };
             draw_text(buf, win_w, win_h, cmd_btn.x + 10 * s, cmd_btn.y + 10 * s, cmd_lbl, 0x00FF_FFFF, s);
             self.hit_boxes.push(HitBox { rect: cmd_btn, action: HitAction::ToggleCmdCtrl });
 
-            let fit_btn = UiRect { x: 258 * s, y: 6 * s, w: 68 * s, h: 28 * s };
+            let fit_btn = UiRect { x: 258 * s, y: bar_y + 6 * s, w: 68 * s, h: 28 * s };
             fill_rounded_rect(buf, win_w, win_h, fit_btn, 6 * s, 0x0033_4155);
             let fit_lbl = if self.fit_to_window { "Fit" } else { "1:1" };
             let fx = fit_btn.x + (fit_btn.w - text_width(fit_lbl, s)) / 2;
@@ -551,7 +552,7 @@ impl App {
             self.hit_boxes.push(HitBox { rect: fit_btn, action: HitAction::ToggleFit });
 
             let stats = format!("{hostname} | {src_w}x{src_h} | {fps} fps | {kbps} kbps");
-            draw_text(buf, win_w, win_h, 340 * s, 16 * s, &stats, 0x0094_A3B8, s);
+            draw_text(buf, win_w, win_h, 340 * s, bar_y + 16 * s, &stats, 0x0094_A3B8, s);
         }
     }
 
@@ -656,7 +657,16 @@ impl ApplicationHandler<AppEvent> for App {
 
                 if self.viewer.is_some() {
                     let s = self.ui_scale();
-                    let show = if self.toolbar_visible { py <= 42 * s } else { py <= 8 * s };
+                    let win_h = self
+                        .window
+                        .as_ref()
+                        .map(|w| w.inner_size().height as i32)
+                        .unwrap_or(0);
+                    let show = if self.toolbar_visible {
+                        py >= win_h - 42 * s
+                    } else {
+                        win_h > 0 && py >= win_h - 8 * s
+                    };
                     if show != self.toolbar_visible {
                         self.toolbar_visible = show;
                         self.force_full_redraw = true;
