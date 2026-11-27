@@ -4,7 +4,7 @@ use crate::protocol::{
 };
 use std::io;
 use std::net::{SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -28,6 +28,8 @@ pub struct SharedFrameBuffer {
 
 pub struct ViewerSession {
     stop: Arc<AtomicBool>,
+    occluded: Arc<AtomicBool>,
+    pending_ack: Arc<AtomicU32>,
     tx: SyncSender<ClientMsg>,
     pub fb: Arc<Mutex<SharedFrameBuffer>>,
     reader_handle: Option<JoinHandle<()>>,
@@ -69,6 +71,8 @@ impl ViewerSession {
 
         let mut w_stream = stream.try_clone()?;
         let stop = Arc::new(AtomicBool::new(false));
+        let occluded = Arc::new(AtomicBool::new(false));
+        let pending_ack = Arc::new(AtomicU32::new(0));
         let fb = Arc::new(Mutex::new(SharedFrameBuffer {
             width: init_w,
             height: init_h,
@@ -104,13 +108,18 @@ impl ViewerSession {
             })?;
 
         let r_stop = Arc::clone(&stop);
+        let r_occluded = Arc::clone(&occluded);
+        let r_pending_ack = Arc::clone(&pending_ack);
         let r_fb = Arc::clone(&fb);
         let ack_tx = tx.clone();
         let reader_handle = thread::Builder::new()
             .name("viewer-reader".into())
             .spawn(move || {
+                const OCCLUDED_ACK_INTERVAL: Duration = Duration::from_millis(350);
                 let mut decoder = TileDecoder::new();
                 let mut stats_timer = Instant::now();
+                let mut last_ack_time = Instant::now();
+                let mut prev_cursor = (0u16, 0u16, false);
                 let mut frames_in_sec: u16 = 0;
                 let mut bytes_in_sec: u64 = 0;
 
@@ -128,6 +137,8 @@ impl ViewerSession {
                             bytes_in_sec += r_scratch.len() as u64;
                             frames_in_sec = frames_in_sec.saturating_add(1);
 
+                            let mut resized = false;
+                            let mut stats_updated = false;
                             if let Ok(mut guard) = r_fb.lock() {
                                 if guard.width != width || guard.height != height {
                                     guard.width = width;
@@ -140,6 +151,7 @@ impl ViewerSession {
                                         max_x: width,
                                         max_y: height,
                                     });
+                                    resized = true;
                                 }
                                 let SharedFrameBuffer {
                                     ref mut pixels,
@@ -165,16 +177,39 @@ impl ViewerSession {
                                     frames_in_sec = 0;
                                     bytes_in_sec = 0;
                                     stats_timer = Instant::now();
+                                    stats_updated = true;
                                 }
                             }
-                            let _ = ack_tx.try_send(ClientMsg::FrameAck { frame_id });
-                            on_frame();
+
+                            let cursor_now = (cursor_x, cursor_y, cursor_visible);
+                            let visual_changed = resized || !tiles.is_empty() || cursor_now != prev_cursor;
+                            prev_cursor = cursor_now;
+
+                            let is_occluded = r_occluded.load(Ordering::Relaxed);
+                            if !is_occluded || last_ack_time.elapsed() >= OCCLUDED_ACK_INTERVAL {
+                                r_pending_ack.store(0, Ordering::Relaxed);
+                                let _ = ack_tx.try_send(ClientMsg::FrameAck { frame_id });
+                                last_ack_time = Instant::now();
+                            } else {
+                                r_pending_ack.store(frame_id, Ordering::Relaxed);
+                            }
+
+                            if !is_occluded && (visual_changed || stats_updated) {
+                                on_frame();
+                            }
                         }
                         Ok(ServerMsg::Hello { .. }) => {}
                         Err(e)
                             if e.kind() == io::ErrorKind::WouldBlock
                                 || e.kind() == io::ErrorKind::TimedOut =>
                         {
+                            if last_ack_time.elapsed() >= OCCLUDED_ACK_INTERVAL {
+                                let fid = r_pending_ack.swap(0, Ordering::Relaxed);
+                                if fid != 0 {
+                                    let _ = ack_tx.try_send(ClientMsg::FrameAck { frame_id: fid });
+                                    last_ack_time = Instant::now();
+                                }
+                            }
                             continue;
                         }
                         Err(e) => {
@@ -191,11 +226,23 @@ impl ViewerSession {
 
         Ok(Self {
             stop,
+            occluded,
+            pending_ack,
             tx,
             fb,
             reader_handle: Some(reader_handle),
             writer_handle: Some(writer_handle),
         })
+    }
+
+    pub fn set_occluded(&self, occluded: bool) {
+        self.occluded.store(occluded, Ordering::Relaxed);
+        if !occluded {
+            let fid = self.pending_ack.swap(0, Ordering::Relaxed);
+            if fid != 0 {
+                let _ = self.tx.try_send(ClientMsg::FrameAck { frame_id: fid });
+            }
+        }
     }
 
     pub fn send_mouse_move(&self, x: u16, y: u16) {

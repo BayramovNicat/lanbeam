@@ -187,6 +187,33 @@ pub fn compute_viewport(
     }
 }
 
+pub fn fill_letterbox(buf: &mut [u32], bw: usize, bh: usize, vp: UiRect, color: u32) {
+    let w = bw as i32;
+    let h = bh as i32;
+    // Top bar
+    if vp.y > 0 {
+        fill_rect(buf, bw, bh, UiRect { x: 0, y: 0, w, h: vp.y }, color);
+    }
+    // Bottom bar
+    let vp_bottom = vp.y + vp.h;
+    if vp_bottom < h {
+        fill_rect(buf, bw, bh, UiRect { x: 0, y: vp_bottom, w, h: h - vp_bottom }, color);
+    }
+    let mid_y = vp.y.max(0);
+    let mid_h = (vp_bottom.min(h) - mid_y).max(0);
+    if mid_h > 0 {
+        // Left bar
+        if vp.x > 0 {
+            fill_rect(buf, bw, bh, UiRect { x: 0, y: mid_y, w: vp.x, h: mid_h }, color);
+        }
+        // Right bar
+        let vp_right = vp.x + vp.w;
+        if vp_right < w {
+            fill_rect(buf, bw, bh, UiRect { x: vp_right, y: mid_y, w: w - vp_right, h: mid_h }, color);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn blit_scaled_xrgb(
     dst: &mut [u32],
@@ -227,15 +254,50 @@ pub fn blit_scaled_xrgb(
         return;
     }
 
+    // Fast path: 1:1 unscaled copy
+    if vp.w as usize == src_w && vp.h as usize == src_h {
+        let sx0 = (dx0 as i32 - vp.x) as usize;
+        let copy_w = (dx1 - dx0).min(src_w.saturating_sub(sx0));
+        if copy_w == 0 {
+            return;
+        }
+        for dy in dy0..dy1 {
+            let sy = (dy as i32 - vp.y) as usize;
+            if sy >= src_h {
+                break;
+            }
+            let src_off = sy * src_w + sx0;
+            let dst_off = dy * win_w + dx0;
+            dst[dst_off..dst_off + copy_w].copy_from_slice(&src[src_off..src_off + copy_w]);
+        }
+        return;
+    }
+
+    // Precompute horizontal source indices once per frame instead of dividing per pixel.
+    let vp_w = vp.w as usize;
+    let vp_h = vp.h as usize;
+    let x_map: Vec<usize> = (dx0..dx1)
+        .map(|dx| (((dx as i32 - vp.x) as usize * src_w) / vp_w).min(src_w - 1))
+        .collect();
+
+    let mut prev_sy: Option<usize> = None;
+    let mut prev_dy: usize = 0;
+
     for dy in dy0..dy1 {
-        let sy = (((dy as i32 - vp.y) as usize * src_h) / vp.h as usize).min(src_h - 1);
+        let sy = (((dy as i32 - vp.y) as usize * src_h) / vp_h).min(src_h - 1);
+        let dst_start = dy * win_w + dx0;
+        if prev_sy == Some(sy) {
+            let prev_start = prev_dy * win_w + dx0;
+            dst.copy_within(prev_start..prev_start + x_map.len(), dst_start);
+            continue;
+        }
         let src_row = &src[sy * src_w..(sy + 1) * src_w];
-        let dst_row = &mut dst[dy * win_w + dx0..dy * win_w + dx1];
-        for (i, d) in dst_row.iter_mut().enumerate() {
-            let dx = dx0 + i;
-            let sx = (((dx as i32 - vp.x) as usize * src_w) / vp.w as usize).min(src_w - 1);
+        let dst_row = &mut dst[dst_start..dst_start + x_map.len()];
+        for (d, &sx) in dst_row.iter_mut().zip(x_map.iter()) {
             *d = src_row[sx];
         }
+        prev_sy = Some(sy);
+        prev_dy = dy;
     }
 }
 

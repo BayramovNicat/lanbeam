@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use ui_draw::{
     UiRect, blit_scaled_xrgb, compute_viewport, draw_cursor_overlay, draw_rounded_border,
-    draw_text, fill_circle, fill_rect, fill_rounded_rect, text_width,
+    draw_text, fill_circle, fill_letterbox, fill_rect, fill_rounded_rect, text_width,
 };
 use viewer::ViewerSession;
 use winit::application::ApplicationHandler;
@@ -32,7 +32,9 @@ const WINDOW_ICON_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
 
 #[derive(Debug, Clone, Copy)]
 enum AppEvent {
-    Wake,
+    ViewerFrame,
+    DiscoveryUpdate,
+    HostStatus,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +64,8 @@ struct App {
 
     window: Option<Arc<Window>>,
     surface: Option<Surface<Arc<Window>, Arc<Window>>>,
+    surface_size: Option<(u32, u32)>,
+    occluded: bool,
 
     discovery: Option<DiscoveryService>,
     host: Option<HostService>,
@@ -102,7 +106,7 @@ impl App {
             hostname.clone(),
             screen_size,
             move || {
-                let _ = wake_proxy.send_event(AppEvent::Wake);
+                let _ = wake_proxy.send_event(AppEvent::DiscoveryUpdate);
             },
         );
 
@@ -115,6 +119,8 @@ impl App {
             can_share,
             window: None,
             surface: None,
+            surface_size: None,
+            occluded: false,
             discovery: Some(discovery),
             host: None,
             viewer: None,
@@ -156,7 +162,7 @@ impl App {
                 move || platform::create_capturer(demo),
                 move || platform::create_injector(demo),
                 move || {
-                    let _ = wake.send_event(AppEvent::Wake);
+                    let _ = wake.send_event(AppEvent::HostStatus);
                 },
             ) {
                 Ok(h) => {
@@ -180,9 +186,10 @@ impl App {
         self.status_error = None;
         let wake = self.proxy.clone();
         match ViewerSession::connect(addr, move || {
-            let _ = wake.send_event(AppEvent::Wake);
+            let _ = wake.send_event(AppEvent::ViewerFrame);
         }) {
             Ok(session) => {
+                session.set_occluded(self.occluded);
                 if let (Some(win), Ok(fb)) = (&self.window, session.fb.lock()) {
                     win.set_title(&format!("LanBeam - {} ({}x{})", fb.hostname, fb.width, fb.height));
                     win.set_cursor(CursorIcon::Default);
@@ -240,6 +247,9 @@ impl App {
     }
 
     fn render(&mut self) {
+        if self.occluded {
+            return;
+        }
         let Some(size) = self.window.as_ref().map(|w| w.inner_size()) else {
             return;
         };
@@ -249,7 +259,18 @@ impl App {
         let Some(mut surface) = self.surface.take() else {
             return;
         };
-        if surface.resize(nw, nh).is_ok()
+        let dims = (size.width, size.height);
+        let resize_ok = if self.surface_size != Some(dims) {
+            if surface.resize(nw, nh).is_ok() {
+                self.surface_size = Some(dims);
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        };
+        if resize_ok
             && let Ok(mut buffer) = surface.buffer_mut()
         {
             let win_w = size.width as usize;
@@ -487,9 +508,7 @@ impl App {
             // softbuffer does not preserve previous frame contents across buffer_mut() calls on macOS,
             // so always blit the full cached framebuffer (which is already updated incrementally by TileDecoder).
             let bg = 0x000A_0D12;
-            if vp.x > 0 || vp.y > 0 || vp.x + vp.w < win_w as i32 || vp.y + vp.h < win_h as i32 {
-                buf.fill(bg);
-            }
+            fill_letterbox(buf, win_w, win_h, vp, bg);
             blit_scaled_xrgb(
                 buf,
                 win_w,
@@ -635,16 +654,43 @@ impl ApplicationHandler<AppEvent> for App {
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: AppEvent) {
-        self.request_redraw();
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
+        if self.occluded {
+            return;
+        }
+        match event {
+            AppEvent::ViewerFrame => {
+                if self.viewer.is_some() {
+                    self.request_redraw();
+                }
+            }
+            AppEvent::DiscoveryUpdate | AppEvent::HostStatus => {
+                if self.viewer.is_none() {
+                    self.request_redraw();
+                }
+            }
+        }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Occluded(occluded) => {
+                self.occluded = occluded;
+                if let Some(v) = &self.viewer {
+                    v.set_occluded(occluded);
+                }
+                if !occluded {
+                    self.force_full_redraw = true;
+                    self.request_redraw();
+                }
+            }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.surface_size = None;
                 self.force_full_redraw = true;
-                self.request_redraw();
+                if !self.occluded {
+                    self.request_redraw();
+                }
             }
             WindowEvent::ModifiersChanged(mods) => {
                 self.modifiers = mods.state();
