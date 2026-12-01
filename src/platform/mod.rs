@@ -8,7 +8,6 @@ pub mod macos;
 pub mod other;
 
 use crate::protocol::{ClipboardFormat, MouseBtn, MoveRect};
-use socket2::SockRef;
 use std::io;
 use std::net::{Ipv4Addr, TcpStream, UdpSocket};
 use winit::keyboard::KeyCode;
@@ -48,9 +47,6 @@ pub struct CapturedFrame<'a> {
 
 pub fn tune_tcp_stream(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
-    let sock = SockRef::from(stream);
-    let _ = sock.set_send_buffer_size(2 * 1024 * 1024);
-    let _ = sock.set_recv_buffer_size(2 * 1024 * 1024);
 }
 
 pub struct HighResTimerGuard;

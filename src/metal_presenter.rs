@@ -71,45 +71,48 @@ inline float4 catmull_weights(float t) {
 
 fragment float4 fs_catmull_rom(
     VsOut in [[stage_in]],
-    texture2d<float, access::read> tex [[texture(0)]],
+    texture2d<float, access::sample> tex [[texture(0)]],
     constant QuadUniforms& u [[buffer(0)]]
 ) {
-    int2 max_coord = int2(u.tex_size) - 1;
     if (u.use_catmull == 0u) {
-        int2 coord = clamp(int2(floor(in.uv * u.tex_size)), int2(0), max_coord);
-        float4 c = tex.read(uint2(coord));
-        return float4(c.rgb, 1.0);
+        constexpr sampler near_s(coord::normalized, address::clamp_to_edge, filter::nearest);
+        return float4(tex.sample(near_s, in.uv).rgb, 1.0);
     }
 
+    constexpr sampler lin_s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 inv_size = 1.0 / u.tex_size;
     float2 pos = in.uv * u.tex_size - 0.5;
-    float2 base_f = floor(pos);
-    float2 f = saturate(pos - base_f);
-    int2 base = int2(base_f);
+    float2 base = floor(pos);
+    float2 f = saturate(pos - base);
 
     float4 wx = catmull_weights(f.x);
     float4 wy = catmull_weights(f.y);
 
-    int xs[4] = {
-        clamp(base.x - 1, 0, max_coord.x),
-        clamp(base.x,     0, max_coord.x),
-        clamp(base.x + 1, 0, max_coord.x),
-        clamp(base.x + 2, 0, max_coord.x)
+    float w12x = wx.y + wx.z;
+    float w12y = wy.y + wy.z;
+    float off12x = wx.z / w12x;
+    float off12y = wy.z / w12y;
+
+    float tx[3] = {
+        (base.x - 0.5) * inv_size.x,
+        (base.x + 0.5 + off12x) * inv_size.x,
+        (base.x + 2.5) * inv_size.x
     };
-    int ys[4] = {
-        clamp(base.y - 1, 0, max_coord.y),
-        clamp(base.y,     0, max_coord.y),
-        clamp(base.y + 1, 0, max_coord.y),
-        clamp(base.y + 2, 0, max_coord.y)
+    float ty[3] = {
+        (base.y - 0.5) * inv_size.y,
+        (base.y + 0.5 + off12y) * inv_size.y,
+        (base.y + 2.5) * inv_size.y
     };
+    float gx[3] = { wx.x, w12x, wx.w };
+    float gy[3] = { wy.x, w12y, wy.w };
 
     float3 sum = float3(0.0);
-    for (int j = 0; j < 4; ++j) {
+    for (int j = 0; j < 3; ++j) {
         float3 row =
-            tex.read(uint2(xs[0], ys[j])).rgb * wx.x +
-            tex.read(uint2(xs[1], ys[j])).rgb * wx.y +
-            tex.read(uint2(xs[2], ys[j])).rgb * wx.z +
-            tex.read(uint2(xs[3], ys[j])).rgb * wx.w;
-        sum += row * wy[j];
+            tex.sample(lin_s, float2(tx[0], ty[j])).rgb * gx[0] +
+            tex.sample(lin_s, float2(tx[1], ty[j])).rgb * gx[1] +
+            tex.sample(lin_s, float2(tx[2], ty[j])).rgb * gx[2];
+        sum += row * gy[j];
     }
     return float4(saturate(sum), 1.0);
 }

@@ -83,6 +83,7 @@ pub struct DxgiCapturer {
     raw_dirty: Vec<RECT>,
     dirty: Vec<Rect>,
     first_frame: bool,
+    blank_skips: u8,
 }
 
 impl DxgiCapturer {
@@ -120,6 +121,7 @@ impl DxgiCapturer {
                 raw_dirty: vec![RECT::default(); 64],
                 dirty: Vec::with_capacity(64),
                 first_frame: true,
+                blank_skips: 0,
             })
         }
     }
@@ -135,6 +137,7 @@ impl DxgiCapturer {
                 self.bgra.resize(w as usize * h as usize * 4, 0);
             }
             self.first_frame = true;
+            self.blank_skips = 0;
             Ok(())
         }
     }
@@ -208,6 +211,12 @@ impl ScreenCapturer for DxgiCapturer {
                 let _ = self.duplication.ReleaseFrame();
                 return Ok(None);
             };
+
+            if self.first_frame && frame_info.LastPresentTime == 0 && self.blank_skips < 3 {
+                self.blank_skips += 1;
+                let _ = self.duplication.ReleaseFrame();
+                return Ok(None);
+            }
 
             let src_tex: ID3D11Texture2D = match resource.cast() {
                 Ok(t) => t,
@@ -418,6 +427,7 @@ impl ScreenCapturer for DxgiCapturer {
             }
 
             self.first_frame = false;
+            self.blank_skips = 0;
 
             Ok(Some(CapturedFrame {
                 width: self.width,
