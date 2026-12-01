@@ -9,6 +9,8 @@ mod metal_presenter;
 mod platform;
 mod protocol;
 mod ui_draw;
+#[cfg(target_os = "macos")]
+mod video_decoder;
 mod viewer;
 
 use discovery::{DiscoveryService, PeerInfo};
@@ -325,12 +327,18 @@ impl App {
                     win.set_cursor(CursorIcon::Default);
                 }
                 self.viewer = Some(session);
+                if let Some(d) = &self.discovery {
+                    d.set_paused(true);
+                }
                 self.toolbar_visible = false;
                 self.force_full_redraw = true;
                 self.update_shortcut_tap_active();
                 self.sync_local_clipboard_to_remote(true);
             }
             Err(e) => {
+                if let Some(d) = &self.discovery {
+                    d.set_paused(false);
+                }
                 self.status_error = Some(format!("Connect failed ({addr}): {e}"));
                 self.update_shortcut_tap_active();
             }
@@ -341,6 +349,9 @@ impl App {
     fn disconnect_viewer(&mut self) {
         self.release_all_remote_keys();
         self.viewer = None;
+        if let Some(d) = &self.discovery {
+            d.set_paused(false);
+        }
         self.toolbar_visible = false;
         self.force_full_redraw = true;
         self.update_shortcut_tap_active();
@@ -706,7 +717,7 @@ impl App {
         };
 
         let force_full = self.force_full_redraw;
-        let (src_w, src_h, fps, kbps, hostname, disconnected_err) = {
+        let (src_w, src_h, fps, kbps, hostname, disconnected_err, video_frame) = {
             let Ok(mut fb) = viewer.fb.lock() else {
                 return;
             };
@@ -716,7 +727,12 @@ impl App {
                 None
             };
             let dirty = fb.dirty.take();
-            if disc.is_none() {
+            let video_frame = if disc.is_none() && fb.video_active {
+                fb.latest_video.clone()
+            } else {
+                None
+            };
+            if disc.is_none() && video_frame.is_none() {
                 metal.upload_remote_dirty(
                     &fb.pixels,
                     fb.width as u32,
@@ -732,6 +748,7 @@ impl App {
                 fb.kbps,
                 fb.hostname.clone(),
                 disc,
+                video_frame,
             )
         };
 
@@ -742,7 +759,7 @@ impl App {
         }
 
         let vp = compute_viewport(win_w, win_h, src_w, src_h, self.fit_to_window);
-        if self.toolbar_visible {
+        let toolbar = if self.toolbar_visible {
             let s = self.ui_scale();
             let bar_h = (40 * s).min(win_h as i32).max(1) as usize;
             let hit_bar_y = (win_h as i32 - bar_h as i32).max(0);
@@ -763,14 +780,15 @@ impl App {
                 &hostname,
                 &mut self.hit_boxes,
             );
-            metal.present_viewer(
-                win_w as u32,
-                win_h as u32,
-                vp,
-                Some((&self.toolbar_buf, win_w as u32, bar_h as u32)),
-            );
+            Some((self.toolbar_buf.as_slice(), win_w as u32, bar_h as u32))
         } else {
-            metal.present_viewer(win_w as u32, win_h as u32, vp, None);
+            None
+        };
+
+        if let Some(vf) = &video_frame {
+            metal.present_viewer_nv12(vf, win_w as u32, win_h as u32, vp, toolbar);
+        } else {
+            metal.present_viewer(win_w as u32, win_h as u32, vp, toolbar);
         }
     }
 

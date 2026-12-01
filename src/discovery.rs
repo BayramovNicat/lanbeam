@@ -23,6 +23,7 @@ pub struct PeerInfo {
 pub struct DiscoveryService {
     stop: Arc<AtomicBool>,
     sharing: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     probe_now: Arc<AtomicBool>,
     peers: Arc<Mutex<Vec<PeerInfo>>>,
     handle: Option<JoinHandle<()>>,
@@ -41,11 +42,13 @@ impl DiscoveryService {
     {
         let stop = Arc::new(AtomicBool::new(false));
         let sharing = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
         let probe_now = Arc::new(AtomicBool::new(true));
         let peers: Arc<Mutex<Vec<PeerInfo>>> = Arc::new(Mutex::new(Vec::new()));
 
         let stop_t = Arc::clone(&stop);
         let sharing_t = Arc::clone(&sharing);
+        let paused_t = Arc::clone(&paused);
         let probe_t = Arc::clone(&probe_now);
         let peers_t = Arc::clone(&peers);
 
@@ -72,6 +75,10 @@ impl DiscoveryService {
                 let mut last_prune = Instant::now();
 
                 while !stop_t.load(Ordering::Relaxed) {
+                    if !sharing_t.load(Ordering::Relaxed) && paused_t.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(500));
+                        continue;
+                    }
                     if probe_t.swap(false, Ordering::Relaxed) {
                         let _ = sock.send_to(&probe_bytes, bcast_addr);
                         let _ = sock.send_to(&probe_bytes, mcast_addr);
@@ -118,6 +125,7 @@ impl DiscoveryService {
         Self {
             stop,
             sharing,
+            paused,
             probe_now,
             peers,
             handle,
@@ -126,6 +134,14 @@ impl DiscoveryService {
 
     pub fn set_sharing(&self, enabled: bool) {
         self.sharing.store(enabled, Ordering::Relaxed);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+        if !paused {
+            self.probe_now.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn trigger_probe(&self) {

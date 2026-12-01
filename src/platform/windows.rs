@@ -439,6 +439,20 @@ impl ScreenCapturer for DxgiCapturer {
             }))
         }
     }
+
+    fn last_frame(&self) -> Option<CapturedFrame<'_>> {
+        if self.first_frame || self.bgra.is_empty() {
+            return None;
+        }
+        Some(CapturedFrame {
+            width: self.width,
+            height: self.height,
+            stride_bytes: self.width as usize * 4,
+            bgra: &self.bgra,
+            move_rects: &[],
+            dirty_rects: &[],
+        })
+    }
 }
 
 pub struct GdiCapturer {
@@ -529,6 +543,20 @@ impl ScreenCapturer for GdiCapturer {
                 dirty_rects: &self.dirty,
             }))
         }
+    }
+
+    fn last_frame(&self) -> Option<CapturedFrame<'_>> {
+        if self.bgra.is_empty() {
+            return None;
+        }
+        Some(CapturedFrame {
+            width: self.width,
+            height: self.height,
+            stride_bytes: self.width as usize * 4,
+            bgra: &self.bgra,
+            move_rects: &[],
+            dirty_rects: &[],
+        })
     }
 }
 

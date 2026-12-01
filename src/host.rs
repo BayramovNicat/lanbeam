@@ -1,8 +1,9 @@
-use crate::codec::TileEncoder;
-use crate::platform::{self, ClipboardPayload, InputInjector, ScreenCapturer};
+use crate::codec::{TileEncoder, estimate_dirty_tiles};
+use crate::platform::{self, ClipboardPayload, H264Encoder, InputInjector, ScreenCapturer};
 use crate::protocol::{
-    ClientMsg, PROTOCOL_VERSION, ServerMsg, read_client_msg, serialize_frame_update_into,
-    serialize_server_msg_into, write_server_msg,
+    CLIENT_CAP_H264, ClientMsg, PROTOCOL_VERSION, ServerMsg, read_client_msg,
+    serialize_frame_update_into, serialize_server_msg_into, serialize_video_frame_into,
+    write_server_msg,
 };
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream};
@@ -148,10 +149,14 @@ fn run_host_session<C, I, F>(
     let _timer_guard = platform::HighResTimerGuard::new();
 
     let mut r_scratch = Vec::new();
-    match read_client_msg(&mut stream, &mut r_scratch) {
-        Ok(ClientMsg::Hello { version }) if version == PROTOCOL_VERSION => {}
+    let client_caps = match read_client_msg(&mut stream, &mut r_scratch) {
+        Ok(ClientMsg::Hello {
+            version,
+            capabilities,
+        }) if version == PROTOCOL_VERSION => capabilities,
         _ => return,
-    }
+    };
+    let client_supports_h264 = (client_caps & CLIENT_CAP_H264) != 0;
 
     let mut capturer = match capturer_factory() {
         Ok(c) => c,
@@ -314,8 +319,23 @@ fn run_host_session<C, I, F>(
         .ok();
 
     const MAX_IN_FLIGHT: u32 = 3;
+    const H264_ENTER_DIRTY_TILES: usize = 64;
+    const H264_SETTLE_IDLE: Duration = Duration::from_millis(250);
+
     let session_start = Instant::now();
     let mut encoder = TileEncoder::new();
+    let mut h264_encoder: Option<Box<dyn H264Encoder>> = if client_supports_h264 {
+        platform::create_h264_encoder(init_w, init_h)
+    } else {
+        None
+    };
+    let mut h264_dims = (init_w, init_h);
+    let mut h264_disabled = !client_supports_h264 || h264_encoder.is_none();
+    let mut in_h264_mode = false;
+    let mut force_h264_idr = false;
+    let mut force_tile_keyframe = false;
+    let mut last_heavy_motion = Instant::now() - H264_SETTLE_IDLE;
+
     let mut frame_id: u32 = 1;
     let mut last_sent = Instant::now();
     let mut stats_timer = Instant::now();
@@ -348,45 +368,164 @@ fn run_host_session<C, I, F>(
                     ((frame.width as u32) << 16) | (frame.height as u32),
                     Ordering::Relaxed,
                 );
-                let force_key = frame_id == 1;
-                let tiles = encoder.encode_frame(
-                    frame.bgra,
-                    frame.stride_bytes,
-                    frame.width,
-                    frame.height,
-                    frame.move_rects,
-                    frame.dirty_rects,
-                    force_key,
-                );
-                if tiles.is_empty()
-                    && frame.move_rects.is_empty()
-                    && last_sent.elapsed() < Duration::from_secs(1)
-                {
-                    continue;
-                }
-                last_sent = Instant::now();
-                let encode_us = t_enc.elapsed().as_micros().min(u32::MAX as u128) as u32;
 
-                let mut pkt = recycle_rx
-                    .try_recv()
-                    .unwrap_or_else(|_| Vec::with_capacity(128 * 1024));
-                serialize_frame_update_into(
-                    &mut pkt,
-                    frame_id,
-                    frame.width,
-                    frame.height,
-                    capture_us,
-                    encode_us,
-                    frame.move_rects,
-                    &tiles,
-                );
-                if write_tx.send(pkt).is_err() {
-                    break;
+                if !h264_disabled && h264_dims != (frame.width, frame.height) {
+                    h264_encoder = platform::create_h264_encoder(frame.width, frame.height);
+                    h264_dims = (frame.width, frame.height);
+                    in_h264_mode = false;
+                    force_tile_keyframe = true;
+                    if h264_encoder.is_none() {
+                        h264_disabled = true;
+                    }
                 }
-                frames_in_sec = frames_in_sec.saturating_add(1);
-                frame_id = frame_id.wrapping_add(1).max(1);
+
+                let dirty_tile_count =
+                    estimate_dirty_tiles(frame.dirty_rects, frame.width, frame.height);
+                let heavy_motion = frame_id > 1 && dirty_tile_count >= H264_ENTER_DIRTY_TILES;
+                if heavy_motion {
+                    last_heavy_motion = Instant::now();
+                }
+
+                let want_h264 = frame_id > 1
+                    && h264_encoder.is_some()
+                    && (heavy_motion
+                        || (in_h264_mode && last_heavy_motion.elapsed() < H264_SETTLE_IDLE));
+
+                let mut sent_h264 = false;
+                if want_h264 && let Some(h264) = h264_encoder.as_mut() {
+                    if !in_h264_mode {
+                        in_h264_mode = true;
+                        force_h264_idr = true;
+                    }
+                    match h264.encode_bgra(frame.bgra, frame.stride_bytes, force_h264_idr) {
+                        Ok(Some(encoded)) => {
+                            force_h264_idr = false;
+                            last_sent = Instant::now();
+                            let encode_us =
+                                t_enc.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                            let mut pkt = recycle_rx
+                                .try_recv()
+                                .unwrap_or_else(|_| Vec::with_capacity(128 * 1024));
+                            serialize_video_frame_into(
+                                &mut pkt,
+                                frame_id,
+                                frame.width,
+                                frame.height,
+                                capture_us,
+                                encode_us,
+                                encoded.is_keyframe,
+                                encoded.data,
+                            );
+                            if write_tx.send(pkt).is_err() {
+                                break;
+                            }
+                            frames_in_sec = frames_in_sec.saturating_add(1);
+                            frame_id = frame_id.wrapping_add(1).max(1);
+                            sent_h264 = true;
+                        }
+                        Ok(None) => {
+                            sent_h264 = true;
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[lanbeam-host] H.264 encode failed, falling back to tiles: {err}"
+                            );
+                            h264_encoder = None;
+                            h264_disabled = true;
+                            in_h264_mode = false;
+                            force_tile_keyframe = true;
+                        }
+                    }
+                }
+
+                if !sent_h264 {
+                    if in_h264_mode {
+                        in_h264_mode = false;
+                        force_tile_keyframe = true;
+                    }
+                    let force_key = frame_id == 1 || std::mem::take(&mut force_tile_keyframe);
+                    let tiles = encoder.encode_frame(
+                        frame.bgra,
+                        frame.stride_bytes,
+                        frame.width,
+                        frame.height,
+                        frame.move_rects,
+                        frame.dirty_rects,
+                        force_key,
+                    );
+                    if tiles.is_empty()
+                        && frame.move_rects.is_empty()
+                        && last_sent.elapsed() < Duration::from_secs(1)
+                    {
+                        continue;
+                    }
+                    last_sent = Instant::now();
+                    let encode_us = t_enc.elapsed().as_micros().min(u32::MAX as u128) as u32;
+
+                    let mut pkt = recycle_rx
+                        .try_recv()
+                        .unwrap_or_else(|_| Vec::with_capacity(128 * 1024));
+                    serialize_frame_update_into(
+                        &mut pkt,
+                        frame_id,
+                        frame.width,
+                        frame.height,
+                        capture_us,
+                        encode_us,
+                        frame.move_rects,
+                        &tiles,
+                    );
+                    if write_tx.send(pkt).is_err() {
+                        break;
+                    }
+                    frames_in_sec = frames_in_sec.saturating_add(1);
+                    frame_id = frame_id.wrapping_add(1).max(1);
+                }
             }
-            Ok(None) => {}
+            Ok(None) => {
+                // Once motion stops after an H.264 burst, settle with a crisp lossless tile keyframe.
+                if in_h264_mode
+                    && last_heavy_motion.elapsed() >= H264_SETTLE_IDLE
+                    && let Some(frame) = capturer.last_frame()
+                {
+                    in_h264_mode = false;
+                    force_tile_keyframe = false;
+                    let t_enc = Instant::now();
+                    let capture_us = session_start.elapsed().as_micros() as u64;
+                    let tiles = encoder.encode_frame(
+                        frame.bgra,
+                        frame.stride_bytes,
+                        frame.width,
+                        frame.height,
+                        &[],
+                        &[],
+                        true,
+                    );
+                    if !tiles.is_empty() {
+                        last_sent = Instant::now();
+                        let encode_us =
+                            t_enc.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                        let mut pkt = recycle_rx
+                            .try_recv()
+                            .unwrap_or_else(|_| Vec::with_capacity(128 * 1024));
+                        serialize_frame_update_into(
+                            &mut pkt,
+                            frame_id,
+                            frame.width,
+                            frame.height,
+                            capture_us,
+                            encode_us,
+                            &[],
+                            &tiles,
+                        );
+                        if write_tx.send(pkt).is_err() {
+                            break;
+                        }
+                        frames_in_sec = frames_in_sec.saturating_add(1);
+                        frame_id = frame_id.wrapping_add(1).max(1);
+                    }
+                }
+            }
             Err(_) => {
                 thread::sleep(Duration::from_millis(20));
             }

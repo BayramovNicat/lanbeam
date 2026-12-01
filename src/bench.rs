@@ -260,6 +260,7 @@ pub fn run_live_bench(addr: SocketAddr, seconds: u64) -> io::Result<()> {
     let total_lz4: u64 = list.iter().map(|f| f.lz4_tile_count as u64).sum();
     let total_jpeg: u64 = list.iter().map(|f| f.jpeg_tile_count as u64).sum();
     let total_raw: u64 = list.iter().map(|f| f.raw_tile_count as u64).sum();
+    let total_h264: u64 = list.iter().filter(|f| f.h264_frame).count() as u64;
 
     println!("\n=== Live Benchmark Results ({hostname} {sw}x{sh}, {elapsed_s:.2}s) ===");
     println!("Throughput : {total_frames} frames | avg={avg_fps:.1} fps | peak={peak_fps} fps");
@@ -274,7 +275,7 @@ pub fn run_live_bench(addr: SocketAddr, seconds: u64) -> io::Result<()> {
         sizes_kb.iter().copied().fold(0.0, f64::max)
     );
     println!(
-        "Codec Mix  : MoveRects={total_moves} | LZ4 tiles={total_lz4} | JPEG tiles={total_jpeg} | Raw={total_raw}"
+        "Codec Mix  : H264={total_h264} frames | MoveRects={total_moves} | LZ4={total_lz4} | JPEG={total_jpeg} | Raw={total_raw}"
     );
     println!(
         "Host Encode: avg={:.2} ms | p95={:.2} ms",

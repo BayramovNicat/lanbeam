@@ -1,6 +1,6 @@
 [package]
 name = "lanbeam"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "Ultra-lightweight Rust LAN screen broadcast & remote control"
 license = "MIT"
@@ -42,7 +42,9 @@ objc2-metal = { version = "0.3", features = [
     "MTLTypes",
     "MTLRenderPass",
     "MTLDrawable",
+    "objc2-io-surface",
 ] }
+objc2-io-surface = "0.3"
 raw-window-handle = "0.6"
 
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -55,9 +57,13 @@ windows = { version = "0.61", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Media",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_SystemInformation",
+    "Win32_System_Variant",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",

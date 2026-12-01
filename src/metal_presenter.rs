@@ -2,10 +2,12 @@
 
 use crate::codec::DirtyBounds;
 use crate::ui_draw::UiRect;
+use crate::video_decoder::DecodedVideoFrame;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_app_kit::NSView;
 use objc2_foundation::{NSString, NSSize};
+use objc2_io_surface::IOSurfaceRef;
 use objc2_metal::{
     MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice,
     MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion,
@@ -69,19 +71,14 @@ inline float4 catmull_weights(float t) {
     );
 }
 
-fragment float4 fs_catmull_rom(
-    VsOut in [[stage_in]],
-    texture2d<float, access::sample> tex [[texture(0)]],
-    constant QuadUniforms& u [[buffer(0)]]
+inline float3 sample_catmull_9tap(
+    texture2d<float, access::sample> tex,
+    float2 uv,
+    float2 tex_size
 ) {
-    if (u.use_catmull == 0u) {
-        constexpr sampler near_s(coord::normalized, address::clamp_to_edge, filter::nearest);
-        return float4(tex.sample(near_s, in.uv).rgb, 1.0);
-    }
-
     constexpr sampler lin_s(coord::normalized, address::clamp_to_edge, filter::linear);
-    float2 inv_size = 1.0 / u.tex_size;
-    float2 pos = in.uv * u.tex_size - 0.5;
+    float2 inv_size = 1.0 / tex_size;
+    float2 pos = uv * tex_size - 0.5;
     float2 base = floor(pos);
     float2 f = saturate(pos - base);
 
@@ -114,7 +111,45 @@ fragment float4 fs_catmull_rom(
             tex.sample(lin_s, float2(tx[2], ty[j])).rgb * gx[2];
         sum += row * gy[j];
     }
-    return float4(saturate(sum), 1.0);
+    return saturate(sum);
+}
+
+fragment float4 fs_catmull_rom(
+    VsOut in [[stage_in]],
+    texture2d<float, access::sample> tex [[texture(0)]],
+    constant QuadUniforms& u [[buffer(0)]]
+) {
+    if (u.use_catmull == 0u) {
+        constexpr sampler near_s(coord::normalized, address::clamp_to_edge, filter::nearest);
+        return float4(tex.sample(near_s, in.uv).rgb, 1.0);
+    }
+    return float4(sample_catmull_9tap(tex, in.uv, u.tex_size), 1.0);
+}
+
+fragment float4 fs_catmull_rom_nv12(
+    VsOut in [[stage_in]],
+    texture2d<float, access::sample> tex_y [[texture(0)]],
+    texture2d<float, access::sample> tex_uv [[texture(1)]],
+    constant QuadUniforms& u [[buffer(0)]]
+) {
+    constexpr sampler near_s(coord::normalized, address::clamp_to_edge, filter::nearest);
+    constexpr sampler lin_s(coord::normalized, address::clamp_to_edge, filter::linear);
+
+    float y_raw = (u.use_catmull == 0u)
+        ? tex_y.sample(near_s, in.uv).r
+        : sample_catmull_9tap(tex_y, in.uv, u.tex_size).r;
+    float2 uv_raw = tex_uv.sample(lin_s, in.uv).rg;
+
+    // BT.709 video-range ('420v') -> full-range RGB
+    float y = (y_raw - 16.0 / 255.0) * (255.0 / 219.0);
+    float cb = (uv_raw.x - 128.0 / 255.0) * (255.0 / 224.0);
+    float cr = (uv_raw.y - 128.0 / 255.0) * (255.0 / 224.0);
+    float3 rgb = float3(
+        y + 1.5748 * cr,
+        y - 0.187324 * cb - 0.468124 * cr,
+        y + 1.8556 * cb
+    );
+    return float4(saturate(rgb), 1.0);
 }
 
 fragment float4 fs_overlay(
@@ -145,6 +180,7 @@ pub struct MetalPresenter {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     layer: Retained<CAMetalLayer>,
     catmull_pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    catmull_nv12_pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     overlay_pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     remote_tex: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     remote_size: (u32, u32),
@@ -160,7 +196,8 @@ impl MetalPresenter {
             .newCommandQueue()
             .ok_or_else(|| io::Error::other("Failed to create Metal command queue"))?;
 
-        let (catmull_pipeline, overlay_pipeline) = build_pipelines(&device)?;
+        let (catmull_pipeline, catmull_nv12_pipeline, overlay_pipeline) =
+            build_pipelines(&device)?;
 
         let layer = CAMetalLayer::new();
         layer.setDevice(Some(&device));
@@ -192,6 +229,7 @@ impl MetalPresenter {
             queue,
             layer,
             catmull_pipeline,
+            catmull_nv12_pipeline,
             overlay_pipeline,
             remote_tex: None,
             remote_size: (0, 0),
@@ -282,41 +320,7 @@ impl MetalPresenter {
                 draw_quad(&enc, &self.catmull_pipeline, remote_tex, &uniforms);
             }
 
-            if let Some((tb_pixels, tb_w, tb_h)) = toolbar
-                && tb_w > 0
-                && tb_h > 0
-                && tb_pixels.len() >= (tb_w as usize * tb_h as usize)
-            {
-                if self.overlay_size != (tb_w, tb_h) || self.overlay_tex.is_none() {
-                    self.overlay_tex = create_shared_texture(&self.device, tb_w, tb_h);
-                    self.overlay_size = (tb_w, tb_h);
-                }
-                if let Some(ov_tex) = &self.overlay_tex {
-                    upload_texture_region(
-                        ov_tex,
-                        tb_pixels,
-                        tb_w as usize,
-                        tb_h as usize,
-                        DirtyBounds {
-                            min_x: 0,
-                            min_y: 0,
-                            max_x: tb_w as u16,
-                            max_y: tb_h as u16,
-                        },
-                    );
-                    let bar_y = win_h.saturating_sub(tb_h) as f32;
-                    let uniforms = QuadUniforms {
-                        origin: [0.0, bar_y],
-                        size: [tb_w as f32, tb_h as f32],
-                        viewport_size: [win_w as f32, win_h as f32],
-                        tex_size: [tb_w as f32, tb_h as f32],
-                        use_catmull: 0,
-                        _pad: 0,
-                    };
-                    draw_quad(&enc, &self.overlay_pipeline, ov_tex, &uniforms);
-                }
-            }
-
+            self.present_toolbar_overlay(&enc, win_w, win_h, toolbar);
             enc.endEncoding();
         }
 
@@ -324,6 +328,118 @@ impl MetalPresenter {
             ProtocolObject::from_ref(&*drawable);
         cmd_buf.presentDrawable(mtl_drawable);
         cmd_buf.commit();
+    }
+
+    pub fn present_viewer_nv12(
+        &mut self,
+        frame: &DecodedVideoFrame,
+        win_w: u32,
+        win_h: u32,
+        vp: UiRect,
+        toolbar: Option<(&[u32], u32, u32)>,
+    ) {
+        let Some(iosurf_ptr) = frame.iosurface_ptr() else {
+            return;
+        };
+        let iosurf: &IOSurfaceRef = unsafe { &*(iosurf_ptr.as_ptr() as *const IOSurfaceRef) };
+        let y_tex = create_iosurface_texture(
+            &self.device,
+            iosurf,
+            0,
+            MTLPixelFormat::R8Unorm,
+            frame.width,
+            frame.height,
+        );
+        let uv_tex = create_iosurface_texture(
+            &self.device,
+            iosurf,
+            1,
+            MTLPixelFormat::RG8Unorm,
+            (frame.width / 2).max(1),
+            (frame.height / 2).max(1),
+        );
+        let (Some(y_tex), Some(uv_tex)) = (y_tex, uv_tex) else {
+            return;
+        };
+
+        let Some(drawable) = self.layer.nextDrawable() else {
+            return;
+        };
+        let Some(cmd_buf) = self.queue.commandBuffer() else {
+            return;
+        };
+
+        let pass = make_clear_pass(&drawable.texture(), 10.0 / 255.0, 13.0 / 255.0, 18.0 / 255.0);
+        if let Some(enc) = cmd_buf.renderCommandEncoderWithDescriptor(&pass) {
+            if frame.width > 0 && frame.height > 0 && vp.w > 0 && vp.h > 0 {
+                let use_catmull =
+                    if vp.w as u32 == frame.width && vp.h as u32 == frame.height {
+                        0
+                    } else {
+                        1
+                    };
+                let uniforms = QuadUniforms {
+                    origin: [vp.x as f32, vp.y as f32],
+                    size: [vp.w as f32, vp.h as f32],
+                    viewport_size: [win_w as f32, win_h as f32],
+                    tex_size: [frame.width as f32, frame.height as f32],
+                    use_catmull,
+                    _pad: 0,
+                };
+                draw_nv12_quad(&enc, &self.catmull_nv12_pipeline, &y_tex, &uv_tex, &uniforms);
+            }
+
+            self.present_toolbar_overlay(&enc, win_w, win_h, toolbar);
+            enc.endEncoding();
+        }
+
+        let mtl_drawable: &ProtocolObject<dyn objc2_metal::MTLDrawable> =
+            ProtocolObject::from_ref(&*drawable);
+        cmd_buf.presentDrawable(mtl_drawable);
+        cmd_buf.commit();
+    }
+
+    fn present_toolbar_overlay(
+        &mut self,
+        enc: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        win_w: u32,
+        win_h: u32,
+        toolbar: Option<(&[u32], u32, u32)>,
+    ) {
+        if let Some((tb_pixels, tb_w, tb_h)) = toolbar
+            && tb_w > 0
+            && tb_h > 0
+            && tb_pixels.len() >= (tb_w as usize * tb_h as usize)
+        {
+            if self.overlay_size != (tb_w, tb_h) || self.overlay_tex.is_none() {
+                self.overlay_tex = create_shared_texture(&self.device, tb_w, tb_h);
+                self.overlay_size = (tb_w, tb_h);
+            }
+            if let Some(ov_tex) = &self.overlay_tex {
+                upload_texture_region(
+                    ov_tex,
+                    tb_pixels,
+                    tb_w as usize,
+                    tb_h as usize,
+                    DirtyBounds {
+                        min_x: 0,
+                        min_y: 0,
+                        max_x: tb_w as u16,
+                        max_y: tb_h as u16,
+                    },
+                );
+                let bar_y = win_h.saturating_sub(tb_h) as f32;
+                let uniforms = QuadUniforms {
+                    origin: [0.0, bar_y],
+                    size: [tb_w as f32, tb_h as f32],
+                    viewport_size: [win_w as f32, win_h as f32],
+                    tex_size: [tb_w as f32, tb_h as f32],
+                    use_catmull: 0,
+                    _pad: 0,
+                };
+                draw_quad(enc, &self.overlay_pipeline, ov_tex, &uniforms);
+            }
+        }
     }
 
     pub fn present_lobby(&mut self, pixels: &[u32], win_w: u32, win_h: u32) {
@@ -389,7 +505,7 @@ pub fn benchmark_metal_catmull(
     let queue = device
         .newCommandQueue()
         .ok_or_else(|| io::Error::other("Failed to create Metal command queue"))?;
-    let (catmull_pipeline, _) = build_pipelines(&device)?;
+    let (catmull_pipeline, _, _) = build_pipelines(&device)?;
 
     let src_tex = create_shared_texture(&device, src_w, src_h)
         .ok_or_else(|| io::Error::other("Failed to create Metal source texture"))?;
@@ -465,7 +581,9 @@ pub fn benchmark_metal_catmull(
 
 type PipelineState = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 
-fn build_pipelines(device: &ProtocolObject<dyn MTLDevice>) -> io::Result<(PipelineState, PipelineState)> {
+fn build_pipelines(
+    device: &ProtocolObject<dyn MTLDevice>,
+) -> io::Result<(PipelineState, PipelineState, PipelineState)> {
     let src = NSString::from_str(SHADER_SOURCE);
     let library = device
         .newLibraryWithSource_options_error(&src, None)
@@ -473,6 +591,7 @@ fn build_pipelines(device: &ProtocolObject<dyn MTLDevice>) -> io::Result<(Pipeli
 
     let vs_name = NSString::from_str("vs_quad");
     let fs_cat_name = NSString::from_str("fs_catmull_rom");
+    let fs_nv12_name = NSString::from_str("fs_catmull_rom_nv12");
     let fs_ov_name = NSString::from_str("fs_overlay");
 
     let vs = library
@@ -481,6 +600,9 @@ fn build_pipelines(device: &ProtocolObject<dyn MTLDevice>) -> io::Result<(Pipeli
     let fs_cat = library
         .newFunctionWithName(&fs_cat_name)
         .ok_or_else(|| io::Error::other("missing fs_catmull_rom"))?;
+    let fs_nv12 = library
+        .newFunctionWithName(&fs_nv12_name)
+        .ok_or_else(|| io::Error::other("missing fs_catmull_rom_nv12"))?;
     let fs_ov = library
         .newFunctionWithName(&fs_ov_name)
         .ok_or_else(|| io::Error::other("missing fs_overlay"))?;
@@ -497,12 +619,38 @@ fn build_pipelines(device: &ProtocolObject<dyn MTLDevice>) -> io::Result<(Pipeli
         .newRenderPipelineStateWithDescriptor_error(&desc)
         .map_err(|e| io::Error::other(format!("Metal pipeline error: {e:?}")))?;
 
+    desc.setFragmentFunction(Some(&fs_nv12));
+    let catmull_nv12 = device
+        .newRenderPipelineStateWithDescriptor_error(&desc)
+        .map_err(|e| io::Error::other(format!("Metal NV12 pipeline error: {e:?}")))?;
+
     desc.setFragmentFunction(Some(&fs_ov));
     let overlay = device
         .newRenderPipelineStateWithDescriptor_error(&desc)
         .map_err(|e| io::Error::other(format!("Metal overlay pipeline error: {e:?}")))?;
 
-    Ok((catmull, overlay))
+    Ok((catmull, catmull_nv12, overlay))
+}
+
+fn create_iosurface_texture(
+    device: &ProtocolObject<dyn MTLDevice>,
+    iosurface: &IOSurfaceRef,
+    plane: usize,
+    pixel_format: MTLPixelFormat,
+    width: u32,
+    height: u32,
+) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+    let desc = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            pixel_format,
+            width as usize,
+            height as usize,
+            false,
+        )
+    };
+    desc.setUsage(MTLTextureUsage::ShaderRead);
+    desc.setStorageMode(MTLStorageMode::Shared);
+    device.newTextureWithDescriptor_iosurface_plane(&desc, iosurface, plane)
 }
 
 fn create_shared_texture(
@@ -594,6 +742,29 @@ fn draw_quad(
     }
     unsafe {
         enc.setFragmentTexture_atIndex(Some(tex), 0);
+        enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
+    }
+}
+
+fn draw_nv12_quad(
+    enc: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    pipeline: &ProtocolObject<dyn MTLRenderPipelineState>,
+    y_tex: &ProtocolObject<dyn MTLTexture>,
+    uv_tex: &ProtocolObject<dyn MTLTexture>,
+    uniforms: &QuadUniforms,
+) {
+    enc.setRenderPipelineState(pipeline);
+    let ptr = uniforms as *const QuadUniforms as *mut c_void;
+    if let Some(nn) = NonNull::new(ptr) {
+        let len = std::mem::size_of::<QuadUniforms>();
+        unsafe {
+            enc.setVertexBytes_length_atIndex(nn, len, 0);
+            enc.setFragmentBytes_length_atIndex(nn, len, 0);
+        }
+    }
+    unsafe {
+        enc.setFragmentTexture_atIndex(Some(y_tex), 0);
+        enc.setFragmentTexture_atIndex(Some(uv_tex), 1);
         enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
     }
 }

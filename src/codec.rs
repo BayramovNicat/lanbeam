@@ -4,6 +4,8 @@ use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use rayon::prelude::*;
 use std::time::{Duration, Instant};
 use zune_jpeg::JpegDecoder;
+use zune_jpeg::zune_core::colorspace::ColorSpace;
+use zune_jpeg::zune_core::options::DecoderOptions;
 
 pub const TILE_SIZE: usize = 64;
 
@@ -601,13 +603,20 @@ pub fn apply_move_rects_bgra(
 }
 
 pub struct TileDecoder {
-    rgb_buf: Vec<u8>,
+    scratch_buf: Vec<u8>,
+    decode_pool: Option<rayon::ThreadPool>,
 }
 
 impl TileDecoder {
     pub fn new() -> Self {
+        let decode_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .thread_name(|i| format!("tile-dec-{i}"))
+            .build()
+            .ok();
         Self {
-            rgb_buf: vec![0u8; TILE_SIZE * TILE_SIZE * 3],
+            scratch_buf: vec![0u8; TILE_SIZE * TILE_SIZE * 4],
+            decode_pool,
         }
     }
 
@@ -633,7 +642,7 @@ impl TileDecoder {
                     w,
                     0,
                     h,
-                    &mut self.rgb_buf,
+                    &mut self.scratch_buf,
                 ) {
                     bounds = Some(match bounds {
                         Some(mut cur) => {
@@ -659,43 +668,50 @@ impl TileDecoder {
         }
 
         let band_stride = w * TILE_SIZE;
-        dst_xrgb[..w * h]
-            .par_chunks_mut(band_stride)
-            .enumerate()
-            .map_init(
-                || vec![0u8; TILE_SIZE * TILE_SIZE * 3],
-                |rgb_buf, (ty, band)| {
-                    let row_y0 = ty * TILE_SIZE;
-                    let band_h = band.len() / w;
-                    let mut local_bounds: Option<DirtyBounds> = None;
-                    for &tile_idx in &buckets[ty] {
-                        let tile = &tiles[tile_idx];
-                        if let Some(tb) =
-                            decode_single_tile(tile, band, w, row_y0, band_h, rgb_buf)
-                        {
-                            local_bounds = Some(match local_bounds {
-                                Some(mut cur) => {
-                                    cur.merge(tb);
-                                    cur
-                                }
-                                None => tb,
-                            });
+        let mut work = || {
+            dst_xrgb[..w * h]
+                .par_chunks_mut(band_stride)
+                .enumerate()
+                .map_init(
+                    || vec![0u8; TILE_SIZE * TILE_SIZE * 4],
+                    |scratch_buf, (ty, band)| {
+                        let row_y0 = ty * TILE_SIZE;
+                        let band_h = band.len() / w;
+                        let mut local_bounds: Option<DirtyBounds> = None;
+                        for &tile_idx in &buckets[ty] {
+                            let tile = &tiles[tile_idx];
+                            if let Some(tb) =
+                                decode_single_tile(tile, band, w, row_y0, band_h, scratch_buf)
+                            {
+                                local_bounds = Some(match local_bounds {
+                                    Some(mut cur) => {
+                                        cur.merge(tb);
+                                        cur
+                                    }
+                                    None => tb,
+                                });
+                            }
                         }
-                    }
-                    local_bounds
-                },
-            )
-            .reduce(
-                || None,
-                |a, b| match (a, b) {
-                    (Some(mut x), Some(y)) => {
-                        x.merge(y);
-                        Some(x)
-                    }
-                    (Some(x), None) | (None, Some(x)) => Some(x),
-                    (None, None) => None,
-                },
-            )
+                        local_bounds
+                    },
+                )
+                .reduce(
+                    || None,
+                    |a, b| match (a, b) {
+                        (Some(mut x), Some(y)) => {
+                            x.merge(y);
+                            Some(x)
+                        }
+                        (Some(x), None) | (None, Some(x)) => Some(x),
+                        (None, None) => None,
+                    },
+                )
+        };
+        if let Some(pool) = &self.decode_pool {
+            pool.install(work)
+        } else {
+            work()
+        }
     }
 
     #[allow(dead_code)]
@@ -760,14 +776,12 @@ fn decode_single_tile(
             blit_rgb24_to_xrgb(&rgb_buf[..expected], dst_band, stride_px, px0, local_y0, tw, th);
         }
         TileCodec::Jpeg => {
-            let mut dec = JpegDecoder::new(tile.data);
-            if let Ok(pixels) = dec.decode() {
-                let expected = tw * th * 3;
-                if pixels.len() >= expected {
-                    blit_rgb24_to_xrgb(&pixels[..expected], dst_band, stride_px, px0, local_y0, tw, th);
-                } else {
-                    return None;
-                }
+            let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::BGRA);
+            let mut dec = JpegDecoder::new_with_options(tile.data, opts);
+            let expected = tw * th * 4;
+            rgb_buf.resize(expected, 0);
+            if dec.decode_into(&mut rgb_buf[..expected]).is_ok() {
+                blit_bgra_to_xrgb(&rgb_buf[..expected], dst_band, stride_px, px0, local_y0, tw, th);
             } else {
                 return None;
             }
@@ -800,6 +814,108 @@ fn blit_rgb24_to_xrgb(
             *d = ((s[0] as u32) << 16) | ((s[1] as u32) << 8) | (s[2] as u32);
         }
     }
+}
+
+#[inline]
+fn blit_bgra_to_xrgb(
+    bgra: &[u8],
+    dst_xrgb: &mut [u32],
+    stride_px: usize,
+    px0: usize,
+    py0: usize,
+    tw: usize,
+    th: usize,
+) {
+    for row in 0..th {
+        let src_row = &bgra[row * tw * 4..(row + 1) * tw * 4];
+        let dst_row =
+            &mut dst_xrgb[(py0 + row) * stride_px + px0..(py0 + row) * stride_px + px0 + tw];
+        for (d, s) in dst_row.iter_mut().zip(src_row.as_chunks::<4>().0.iter()) {
+            *d = ((s[2] as u32) << 16) | ((s[1] as u32) << 8) | (s[0] as u32);
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub fn estimate_dirty_tiles(dirty_rects: &[Rect], width: u16, height: u16) -> usize {
+    if width == 0 || height == 0 {
+        return 0;
+    }
+    let cols = (width as usize).div_ceil(TILE_SIZE);
+    let rows = (height as usize).div_ceil(TILE_SIZE);
+    let mut seen = vec![false; cols * rows];
+    let mut count = 0usize;
+    for r in dirty_rects {
+        if let Some((tx0, ty0, tx1, ty1)) =
+            rect_to_tile_range(r.left, r.top, r.right, r.bottom, width, height)
+        {
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    let idx = ty * cols + tx;
+                    if !seen[idx] {
+                        seen[idx] = true;
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+/// Convert packed top-down BGRA (`width x height`) to BT.709 video-range NV12 (even dimensions).
+#[allow(dead_code)]
+pub fn bgra_to_nv12(
+    bgra: &[u8],
+    stride_bytes: usize,
+    width: usize,
+    height: usize,
+    nv12_out: &mut Vec<u8>,
+) {
+    let w = width & !1;
+    let h = height & !1;
+    if w == 0 || h == 0 || bgra.len() < (h - 1) * stride_bytes + w * 4 {
+        nv12_out.clear();
+        return;
+    }
+    let y_size = w * h;
+    let uv_size = w * (h / 2);
+    nv12_out.resize(y_size + uv_size, 0);
+    let (y_plane, uv_plane) = nv12_out.split_at_mut(y_size);
+
+    y_plane
+        .par_chunks_mut(w * 2)
+        .zip(uv_plane.par_chunks_mut(w))
+        .enumerate()
+        .for_each(|(pair_idx, (y_rows, uv_row))| {
+            let row_top = pair_idx * 2;
+            let src0 = &bgra[row_top * stride_bytes..row_top * stride_bytes + w * 4];
+            let src1 = &bgra[(row_top + 1) * stride_bytes..(row_top + 1) * stride_bytes + w * 4];
+            let (y0_row, y1_row) = y_rows.split_at_mut(w);
+
+            for x2 in 0..(w / 2) {
+                let s0 = &src0[x2 * 8..x2 * 8 + 8];
+                let s1 = &src1[x2 * 8..x2 * 8 + 8];
+
+                let (b00, g00, r00) = (s0[0] as i32, s0[1] as i32, s0[2] as i32);
+                let (b01, g01, r01) = (s0[4] as i32, s0[5] as i32, s0[6] as i32);
+                let (b10, g10, r10) = (s1[0] as i32, s1[1] as i32, s1[2] as i32);
+                let (b11, g11, r11) = (s1[4] as i32, s1[5] as i32, s1[6] as i32);
+
+                y0_row[x2 * 2] = (((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16) as u8;
+                y0_row[x2 * 2 + 1] = (((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16) as u8;
+                y1_row[x2 * 2] = (((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16) as u8;
+                y1_row[x2 * 2 + 1] = (((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16) as u8;
+
+                let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
+                let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
+                let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
+
+                uv_row[x2 * 2] = (((-26 * r_avg - 86 * g_avg + 112 * b_avg + 128) >> 8) + 128) as u8;
+                uv_row[x2 * 2 + 1] =
+                    (((112 * r_avg - 102 * g_avg - 10 * b_avg + 128) >> 8) + 128) as u8;
+            }
+        });
 }
 
 #[inline]
@@ -1043,5 +1159,47 @@ mod tests {
                 ((bgra[off + 2] as u32) << 16) | ((bgra[off + 1] as u32) << 8) | (bgra[off] as u32);
             assert_eq!(got, expected, "pixel {i} should be 100% lossless after settlement");
         }
+    }
+
+    #[test]
+    fn bt709_bgra_to_nv12_colors_and_dimensions() {
+        let w = 4usize;
+        let h = 4usize;
+        let stride = w * 4;
+        // Top-left 2x2: pure white (B=255,G=255,R=255) -> Y=235, U=128, V=128
+        // Top-right 2x2: pure black (0,0,0) -> Y=16, U=128, V=128
+        // Bottom-left 2x2: pure red (B=0,G=0,R=255) -> Y=63, U=102, V=240
+        // Bottom-right 2x2: pure blue (B=255,G=0,R=0) -> Y=32, U=240, V=118
+        let mut bgra = vec![0u8; stride * h];
+        for y in 0..h {
+            for x in 0..w {
+                let off = y * stride + x * 4;
+                let (b, g, r) = match (x < 2, y < 2) {
+                    (true, true) => (255, 255, 255),
+                    (false, true) => (0, 0, 0),
+                    (true, false) => (0, 0, 255),
+                    (false, false) => (255, 0, 0),
+                };
+                bgra[off] = b;
+                bgra[off + 1] = g;
+                bgra[off + 2] = r;
+                bgra[off + 3] = 255;
+            }
+        }
+        let mut nv12 = Vec::new();
+        bgra_to_nv12(&bgra, stride, w, h, &mut nv12);
+        assert_eq!(nv12.len(), w * h + w * (h / 2));
+        // Top-left white Y, UV
+        assert_eq!(nv12[0], 235);
+        assert!((nv12[16] as i32 - 128).abs() <= 1);
+        assert!((nv12[17] as i32 - 128).abs() <= 1);
+        // Top-right black Y, UV
+        assert_eq!(nv12[2], 16);
+        assert_eq!(nv12[18], 128);
+        assert_eq!(nv12[19], 128);
+        // Bottom-left red UV
+        assert!(nv12[21] > 230, "expected high Cr for pure red, got {}", nv12[21]);
+        // Bottom-right blue UV
+        assert!(nv12[22] > 230, "expected high Cb for pure blue, got {}", nv12[22]);
     }
 }

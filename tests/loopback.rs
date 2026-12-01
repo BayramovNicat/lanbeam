@@ -13,6 +13,9 @@ mod host;
 mod platform;
 #[path = "../src/protocol.rs"]
 mod protocol;
+#[cfg(target_os = "macos")]
+#[path = "../src/video_decoder.rs"]
+mod video_decoder;
 #[path = "../src/viewer.rs"]
 mod viewer;
 

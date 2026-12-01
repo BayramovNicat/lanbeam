@@ -1,9 +1,11 @@
 use crate::codec::{DirtyBounds, TileDecoder, apply_move_rects_u32};
 use crate::platform::{self, ClipboardPayload};
 use crate::protocol::{
-    ClientMsg, ClipboardFormat, MouseBtn, PROTOCOL_VERSION, ServerMsgRef, TileCodec,
-    read_server_msg_borrowed_timed, write_client_msg,
+    CLIENT_CAP_H264, ClientMsg, ClipboardFormat, MouseBtn, PROTOCOL_VERSION, ServerMsgRef,
+    TileCodec, read_server_msg_borrowed_timed, write_client_msg,
 };
+#[cfg(target_os = "macos")]
+use crate::video_decoder::{DecodedVideoFrame, VideoToolboxDecoder};
 use std::collections::VecDeque;
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpStream};
@@ -24,15 +26,20 @@ pub struct FrameMetrics {
     pub lz4_tile_count: u16,
     pub jpeg_tile_count: u16,
     pub raw_tile_count: u16,
+    pub h264_frame: bool,
     pub capture_us: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SharedFrameBuffer {
     pub width: u16,
     pub height: u16,
     pub pixels: Vec<u32>,
     pub dirty: Option<DirtyBounds>,
+    #[cfg(target_os = "macos")]
+    pub latest_video: Option<Arc<DecodedVideoFrame>>,
+    #[cfg(target_os = "macos")]
+    pub video_active: bool,
     pub fps: u16,
     pub kbps: u32,
     pub connected: bool,
@@ -164,11 +171,17 @@ impl ViewerSession {
         platform::tune_tcp_stream(&stream);
         stream.set_read_timeout(Some(Duration::from_millis(500)))?;
 
+        let capabilities = if cfg!(target_os = "macos") {
+            CLIENT_CAP_H264
+        } else {
+            0
+        };
         let mut w_scratch = Vec::with_capacity(256);
         write_client_msg(
             &mut stream,
             &ClientMsg::Hello {
                 version: PROTOCOL_VERSION,
+                capabilities,
             },
             &mut w_scratch,
         )?;
@@ -200,6 +213,10 @@ impl ViewerSession {
             height: init_h,
             pixels: vec![0u32; init_w as usize * init_h as usize],
             dirty: None,
+            #[cfg(target_os = "macos")]
+            latest_video: None,
+            #[cfg(target_os = "macos")]
+            video_active: false,
             fps: 0,
             kbps: 0,
             connected: true,
@@ -236,6 +253,8 @@ impl ViewerSession {
             .spawn(move || {
                 const OCCLUDED_ACK_INTERVAL: Duration = Duration::from_millis(350);
                 let mut decoder = TileDecoder::new();
+                #[cfg(target_os = "macos")]
+                let mut h264_decoder: Option<VideoToolboxDecoder> = None;
                 let mut local_w = init_w;
                 let mut local_h = init_h;
                 let mut local_pixels = vec![0u32; init_w as usize * init_h as usize];
@@ -323,6 +342,7 @@ impl ViewerSession {
                                 lz4_tile_count,
                                 jpeg_tile_count,
                                 raw_tile_count,
+                                h264_frame: false,
                                 capture_us,
                             });
 
@@ -353,6 +373,11 @@ impl ViewerSession {
                                         b,
                                     );
                                     guard.dirty = merge_bounds(guard.dirty, Some(b));
+                                    #[cfg(target_os = "macos")]
+                                    {
+                                        guard.video_active = false;
+                                        guard.latest_video = None;
+                                    }
                                 }
 
                                 if stats_timer.elapsed() >= Duration::from_secs(1) {
@@ -366,6 +391,104 @@ impl ViewerSession {
                             }
 
                             if !is_occluded && (combined.is_some() || stats_updated) {
+                                on_frame();
+                            }
+                        }
+                        Ok((
+                            ServerMsgRef::VideoFrame {
+                                frame_id,
+                                width,
+                                height,
+                                capture_us,
+                                encode_us,
+                                is_keyframe: _,
+                                data,
+                            },
+                            wire_recv_us,
+                            wire_bytes,
+                        )) => {
+                            bytes_in_sec += wire_bytes as u64;
+                            frames_in_sec = frames_in_sec.saturating_add(1);
+
+                            let t_dec = Instant::now();
+                            let resized = local_w != width || local_h != height;
+                            if resized {
+                                local_w = width;
+                                local_h = height;
+                                local_pixels.clear();
+                                local_pixels.resize(width as usize * height as usize, 0);
+                                r_dims.store(
+                                    ((width as u32) << 16) | (height as u32),
+                                    Ordering::Relaxed,
+                                );
+                            }
+
+                            #[cfg(target_os = "macos")]
+                            let decoded_video = {
+                                let dec = h264_decoder.get_or_insert_with(VideoToolboxDecoder::new);
+                                dec.decode(data)
+                            };
+                            #[cfg(not(target_os = "macos"))]
+                            let _ = data;
+
+                            let decode_us =
+                                t_dec.elapsed().as_micros().min(u32::MAX as u128) as u32;
+
+                            let is_occluded = r_occluded.load(Ordering::Relaxed);
+                            if !is_occluded || last_ack_time.elapsed() >= OCCLUDED_ACK_INTERVAL {
+                                if let Ok(mut pa) = r_pending_ack.lock() {
+                                    *pa = None;
+                                }
+                                ack_queue.set_ack(frame_id, capture_us);
+                                last_ack_time = Instant::now();
+                            } else if let Ok(mut pa) = r_pending_ack.lock() {
+                                *pa = Some((frame_id, capture_us));
+                            }
+
+                            on_metrics(FrameMetrics {
+                                frame_id,
+                                wire_bytes,
+                                host_encode_us: encode_us,
+                                wire_recv_us,
+                                decode_us,
+                                move_rect_count: 0,
+                                lz4_tile_count: 0,
+                                jpeg_tile_count: 0,
+                                raw_tile_count: 0,
+                                h264_frame: true,
+                                capture_us,
+                            });
+
+                            #[cfg(target_os = "macos")]
+                            let has_video = decoded_video.is_some();
+                            #[cfg(not(target_os = "macos"))]
+                            let has_video = false;
+
+                            let mut stats_updated = false;
+                            if let Ok(mut guard) = r_fb.lock() {
+                                if guard.width != width || guard.height != height {
+                                    guard.width = width;
+                                    guard.height = height;
+                                    guard.pixels.clear();
+                                    guard.pixels.resize(width as usize * height as usize, 0);
+                                }
+                                #[cfg(target_os = "macos")]
+                                if let Some(vf) = decoded_video {
+                                    guard.latest_video = Some(vf);
+                                    guard.video_active = true;
+                                }
+
+                                if stats_timer.elapsed() >= Duration::from_secs(1) {
+                                    guard.fps = frames_in_sec;
+                                    guard.kbps = ((bytes_in_sec * 8) / 1000) as u32;
+                                    frames_in_sec = 0;
+                                    bytes_in_sec = 0;
+                                    stats_timer = Instant::now();
+                                    stats_updated = true;
+                                }
+                            }
+
+                            if !is_occluded && (has_video || stats_updated) {
                                 on_frame();
                             }
                         }

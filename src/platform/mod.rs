@@ -1,6 +1,9 @@
 #[cfg(target_os = "windows")]
 pub mod windows;
 
+#[cfg(target_os = "windows")]
+pub mod windows_h264;
+
 #[cfg(target_os = "macos")]
 pub mod macos;
 
@@ -73,6 +76,25 @@ impl Drop for HighResTimerGuard {
 pub trait ScreenCapturer: Send {
     fn screen_size(&self) -> (u16, u16);
     fn acquire_frame(&mut self, timeout_ms: u32) -> io::Result<Option<CapturedFrame<'_>>>;
+    /// Returns the most recently captured full BGRA frame without waiting for new
+    /// damage, used when settling back from H.264 video to lossless tiles.
+    fn last_frame(&self) -> Option<CapturedFrame<'_>> {
+        None
+    }
+}
+
+pub struct EncodedH264Frame<'a> {
+    pub data: &'a [u8],
+    pub is_keyframe: bool,
+}
+
+pub trait H264Encoder: Send {
+    fn encode_bgra(
+        &mut self,
+        bgra: &[u8],
+        stride_bytes: usize,
+        force_keyframe: bool,
+    ) -> io::Result<Option<EncodedH264Frame<'_>>>;
 }
 
 pub trait InputInjector: Send {
@@ -189,6 +211,24 @@ pub fn create_injector(demo_share: bool) -> Box<dyn InputInjector> {
     {
         let _ = demo_share;
         Box::new(other::NoopInputInjector)
+    }
+}
+
+pub fn create_h264_encoder(width: u16, height: u16) -> Option<Box<dyn H264Encoder>> {
+    #[cfg(target_os = "windows")]
+    {
+        match windows_h264::MfH264Encoder::new(width, height) {
+            Ok(enc) => Some(Box::new(enc)),
+            Err(err) => {
+                eprintln!("[lanbeam-host] H.264 encoder unavailable, falling back to tiles: {err}");
+                None
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (width, height);
+        None
     }
 }
 

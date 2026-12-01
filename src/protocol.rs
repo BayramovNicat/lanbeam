@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 pub const DISCOVERY_PORT: u16 = 49777;
 pub const STREAM_PORT: u16 = 49777;
 pub const MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 77);
-pub const PROTOCOL_VERSION: u8 = 2;
+pub const PROTOCOL_VERSION: u8 = 3;
+pub const CLIENT_CAP_H264: u8 = 1 << 0;
 
 const MAX_PACKET_SIZE: usize = 32 * 1024 * 1024;
 const BEACON_MAGIC: &[u8; 4] = b"MWD1";
@@ -117,7 +118,6 @@ impl ClipboardFormat {
 
 pub const MAX_CLIPBOARD_BYTES: usize = 24 * 1024 * 1024;
 
-// Note: server message tag 0x04 is reserved for future Phase 2 hardware VideoFrame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerMsg {
     Hello {
@@ -136,6 +136,15 @@ pub enum ServerMsg {
     },
     ClipboardSet {
         format: ClipboardFormat,
+        data: Vec<u8>,
+    },
+    VideoFrame {
+        frame_id: u32,
+        width: u16,
+        height: u16,
+        capture_us: u64,
+        encode_us: u32,
+        is_keyframe: bool,
         data: Vec<u8>,
     },
 }
@@ -160,12 +169,22 @@ pub enum ServerMsgRef<'a> {
         format: ClipboardFormat,
         data: &'a [u8],
     },
+    VideoFrame {
+        frame_id: u32,
+        width: u16,
+        height: u16,
+        capture_us: u64,
+        encode_us: u32,
+        is_keyframe: bool,
+        data: &'a [u8],
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientMsg {
     Hello {
         version: u8,
+        capabilities: u8,
     },
     FrameAck {
         frame_id: u32,
@@ -278,6 +297,32 @@ pub fn serialize_frame_update_into(
     scratch[..4].copy_from_slice(&payload_len.to_le_bytes());
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn serialize_video_frame_into(
+    scratch: &mut Vec<u8>,
+    frame_id: u32,
+    width: u16,
+    height: u16,
+    capture_us: u64,
+    encode_us: u32,
+    is_keyframe: bool,
+    data: &[u8],
+) {
+    scratch.clear();
+    scratch.extend_from_slice(&[0u8; 4]);
+    scratch.push(0x04);
+    scratch.extend_from_slice(&frame_id.to_le_bytes());
+    scratch.extend_from_slice(&width.to_le_bytes());
+    scratch.extend_from_slice(&height.to_le_bytes());
+    scratch.extend_from_slice(&capture_us.to_le_bytes());
+    scratch.extend_from_slice(&encode_us.to_le_bytes());
+    scratch.push(u8::from(is_keyframe));
+    scratch.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    scratch.extend_from_slice(data);
+    let payload_len = (scratch.len() - 4) as u32;
+    scratch[..4].copy_from_slice(&payload_len.to_le_bytes());
+}
+
 pub fn serialize_server_msg_into(scratch: &mut Vec<u8>, msg: &ServerMsg) {
     match msg {
         ServerMsg::FrameUpdate {
@@ -298,6 +343,26 @@ pub fn serialize_server_msg_into(scratch: &mut Vec<u8>, msg: &ServerMsg) {
                 *encode_us,
                 move_rects,
                 tiles,
+            );
+        }
+        ServerMsg::VideoFrame {
+            frame_id,
+            width,
+            height,
+            capture_us,
+            encode_us,
+            is_keyframe,
+            data,
+        } => {
+            serialize_video_frame_into(
+                scratch,
+                *frame_id,
+                *width,
+                *height,
+                *capture_us,
+                *encode_us,
+                *is_keyframe,
+                data,
             );
         }
         ServerMsg::Hello {
@@ -430,6 +495,25 @@ pub fn read_server_msg_borrowed_timed<'a, R: Read>(
             let data = cur.read_bytes(data_len)?;
             ServerMsgRef::ClipboardSet { format, data }
         }
+        0x04 => {
+            let frame_id = cur.read_u32()?;
+            let width = cur.read_u16()?;
+            let height = cur.read_u16()?;
+            let capture_us = cur.read_u64()?;
+            let encode_us = cur.read_u32()?;
+            let is_keyframe = cur.read_u8()? != 0;
+            let data_len = cur.read_u32()? as usize;
+            let data = cur.read_bytes(data_len)?;
+            ServerMsgRef::VideoFrame {
+                frame_id,
+                width,
+                height,
+                capture_us,
+                encode_us,
+                is_keyframe,
+                data,
+            }
+        }
         other => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -481,6 +565,23 @@ pub fn read_server_msg<R: Read>(r: &mut R, scratch: &mut Vec<u8>) -> io::Result<
             format,
             data: data.to_vec(),
         }),
+        ServerMsgRef::VideoFrame {
+            frame_id,
+            width,
+            height,
+            capture_us,
+            encode_us,
+            is_keyframe,
+            data,
+        } => Ok(ServerMsg::VideoFrame {
+            frame_id,
+            width,
+            height,
+            capture_us,
+            encode_us,
+            is_keyframe,
+            data: data.to_vec(),
+        }),
     }
 }
 
@@ -492,9 +593,13 @@ pub fn write_client_msg<W: Write>(
     scratch.clear();
     scratch.extend_from_slice(&[0u8; 4]);
     match msg {
-        ClientMsg::Hello { version } => {
+        ClientMsg::Hello {
+            version,
+            capabilities,
+        } => {
             scratch.push(0x10);
             scratch.push(*version);
+            scratch.push(*capabilities);
         }
         ClientMsg::FrameAck {
             frame_id,
@@ -542,6 +647,7 @@ pub fn read_client_msg<R: Read>(r: &mut R, scratch: &mut Vec<u8>) -> io::Result<
     match cur.read_u8()? {
         0x10 => Ok(ClientMsg::Hello {
             version: cur.read_u8()?,
+            capabilities: cur.read_u8()?,
         }),
         0x11 => Ok(ClientMsg::FrameAck {
             frame_id: cur.read_u32()?,
@@ -777,7 +883,7 @@ mod tests {
 
     #[test]
     fn server_and_client_msg_roundtrip() {
-        assert_eq!(PROTOCOL_VERSION, 2);
+        assert_eq!(PROTOCOL_VERSION, 3);
         let mut buf = Vec::new();
         let mut scratch = Vec::new();
         let srv_msgs = vec![
@@ -806,6 +912,15 @@ mod tests {
                     codec: TileCodec::Lz4Rgb24,
                     data: vec![1, 2, 3, 4, 5],
                 }],
+            },
+            ServerMsg::VideoFrame {
+                frame_id: 43,
+                width: 1920,
+                height: 1080,
+                capture_us: 123_473_456,
+                encode_us: 2100,
+                is_keyframe: true,
+                data: vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x28],
             },
             ServerMsg::ClipboardSet {
                 format: ClipboardFormat::Text,
@@ -843,11 +958,25 @@ mod tests {
             }
             other => panic!("unexpected borrowed msg: {other:?}"),
         }
+        match read_server_msg_borrowed(&mut cur2, &mut rscratch).unwrap() {
+            ServerMsgRef::VideoFrame {
+                frame_id,
+                is_keyframe,
+                data,
+                ..
+            } => {
+                assert_eq!(frame_id, 43);
+                assert!(is_keyframe);
+                assert_eq!(data, &[0, 0, 0, 1, 0x67, 0x42, 0x00, 0x28]);
+            }
+            other => panic!("unexpected borrowed video msg: {other:?}"),
+        }
 
         buf.clear();
         let cli_msgs = vec![
             ClientMsg::Hello {
                 version: PROTOCOL_VERSION,
+                capabilities: CLIENT_CAP_H264,
             },
             ClientMsg::FrameAck {
                 frame_id: 42,
