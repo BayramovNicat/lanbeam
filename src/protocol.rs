@@ -1,6 +1,6 @@
 use std::io::{self, Read, Write};
 use std::net::Ipv4Addr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const DISCOVERY_PORT: u16 = 49777;
 pub const STREAM_PORT: u16 = 49777;
@@ -582,12 +582,47 @@ pub fn read_client_msg<R: Read>(r: &mut R, scratch: &mut Vec<u8>) -> io::Result<
     }
 }
 
+const STALL_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn read_framed_payload_timed<'a, R: Read>(
     r: &mut R,
     scratch: &'a mut Vec<u8>,
 ) -> io::Result<(&'a [u8], u32)> {
     let mut len_buf = [0u8; 4];
-    r.read_exact(&mut len_buf)?;
+    let mut hdr_pos = 0usize;
+    let mut last_progress = Instant::now();
+    while hdr_pos < 4 {
+        match r.read(&mut len_buf[hdr_pos..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "eof reading frame header",
+                ));
+            }
+            Ok(n) => {
+                hdr_pos += n;
+                last_progress = Instant::now();
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                if hdr_pos == 0 {
+                    // Stream is still aligned on a frame boundary; let caller check stop flags.
+                    return Err(e);
+                }
+                if last_progress.elapsed() >= STALL_TIMEOUT {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "stalled mid-frame header",
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
     let t_payload = Instant::now();
     let len = u32::from_le_bytes(len_buf) as usize;
     if len == 0 || len > MAX_PACKET_SIZE {
@@ -597,9 +632,42 @@ fn read_framed_payload_timed<'a, R: Read>(
         ));
     }
     scratch.resize(len, 0);
-    r.read_exact(scratch)?;
+    read_exact_resuming(r, scratch)?;
     let wire_us = t_payload.elapsed().as_micros().min(u32::MAX as u128) as u32;
     Ok((scratch.as_slice(), wire_us))
+}
+
+fn read_exact_resuming<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<()> {
+    let mut pos = 0usize;
+    let mut last_progress = Instant::now();
+    while pos < buf.len() {
+        match r.read(&mut buf[pos..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "eof reading frame payload",
+                ));
+            }
+            Ok(n) => {
+                pos += n;
+                last_progress = Instant::now();
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                if last_progress.elapsed() >= STALL_TIMEOUT {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "stalled mid-frame payload",
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 struct CursorReader<'a> {
@@ -810,6 +878,111 @@ mod tests {
         for expected in &cli_msgs {
             let got = read_client_msg(&mut cur, &mut rscratch).unwrap();
             assert_eq!(expected, &got);
+        }
+    }
+
+    #[test]
+    fn timeout_mid_header_and_mid_payload_never_desyncs() {
+        struct ChunkyTimeoutReader {
+            data: Vec<u8>,
+            pos: usize,
+            timeout_at: Vec<usize>,
+        }
+
+        impl Read for ChunkyTimeoutReader {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if let Some(idx) = self.timeout_at.iter().position(|&p| p == self.pos) {
+                    self.timeout_at.remove(idx);
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "simulated timeout"));
+                }
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let next_stop = self
+                    .timeout_at
+                    .iter()
+                    .copied()
+                    .filter(|&p| p > self.pos)
+                    .min()
+                    .unwrap_or(self.data.len());
+                let avail = (next_stop - self.pos).min(out.len()).min(3);
+                out[..avail].copy_from_slice(&self.data[self.pos..self.pos + avail]);
+                self.pos += avail;
+                Ok(avail)
+            }
+        }
+
+        let msgs = vec![
+            ServerMsg::FrameUpdate {
+                frame_id: 1,
+                width: 1920,
+                height: 1080,
+                capture_us: 1000,
+                encode_us: 500,
+                move_rects: vec![],
+                tiles: vec![EncodedTile {
+                    tx: 0,
+                    ty: 0,
+                    codec: TileCodec::Lz4Rgb24,
+                    data: vec![0xAB; 64],
+                }],
+            },
+            ServerMsg::FrameUpdate {
+                frame_id: 2,
+                width: 1920,
+                height: 1080,
+                capture_us: 2000,
+                encode_us: 600,
+                move_rects: vec![],
+                tiles: vec![EncodedTile {
+                    tx: 1,
+                    ty: 2,
+                    codec: TileCodec::Jpeg,
+                    data: vec![0xCD; 48],
+                }],
+            },
+        ];
+
+        let mut wire = Vec::new();
+        let mut wscratch = Vec::new();
+        for m in &msgs {
+            write_server_msg(&mut wire, m, &mut wscratch).unwrap();
+        }
+        let msg1_len = {
+            let mut tmp = Vec::new();
+            write_server_msg(&mut tmp, &msgs[0], &mut wscratch).unwrap();
+            tmp.len()
+        };
+
+        // Inject timeouts: at byte 0 (clean boundary), byte 2 (mid-header),
+        // byte 30 (mid-payload of msg 1), and msg1_len + 2 (mid-header of msg 2).
+        let mut reader = ChunkyTimeoutReader {
+            data: wire,
+            pos: 0,
+            timeout_at: vec![0, 2, 30, msg1_len + 2],
+        };
+        let mut rscratch = Vec::new();
+
+        // First call at byte 0 returns TimedOut cleanly on frame boundary
+        let err = read_server_msg_borrowed(&mut reader, &mut rscratch).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        // Subsequent calls resume mid-header and mid-payload without desyncing
+        match read_server_msg_borrowed(&mut reader, &mut rscratch).unwrap() {
+            ServerMsgRef::FrameUpdate { frame_id, tiles, .. } => {
+                assert_eq!(frame_id, 1);
+                assert_eq!(tiles.len(), 1);
+                assert_eq!(tiles[0].data, &[0xAB; 64]);
+            }
+            other => panic!("unexpected msg 1: {other:?}"),
+        }
+        match read_server_msg_borrowed(&mut reader, &mut rscratch).unwrap() {
+            ServerMsgRef::FrameUpdate { frame_id, tiles, .. } => {
+                assert_eq!(frame_id, 2);
+                assert_eq!(tiles.len(), 1);
+                assert_eq!(tiles[0].data, &[0xCD; 48]);
+            }
+            other => panic!("unexpected msg 2: {other:?}"),
         }
     }
 }
