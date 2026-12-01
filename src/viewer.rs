@@ -357,6 +357,10 @@ impl ViewerSession {
                             }
 
                             let mut stats_updated = false;
+                            #[cfg(target_os = "macos")]
+                            let mut exited_video = false;
+                            #[cfg(not(target_os = "macos"))]
+                            let exited_video = false;
                             if let Ok(mut guard) = r_fb.lock() {
                                 if guard.width != width || guard.height != height {
                                     guard.width = width;
@@ -373,11 +377,12 @@ impl ViewerSession {
                                         b,
                                     );
                                     guard.dirty = merge_bounds(guard.dirty, Some(b));
-                                    #[cfg(target_os = "macos")]
-                                    {
-                                        guard.video_active = false;
-                                        guard.latest_video = None;
-                                    }
+                                }
+                                #[cfg(target_os = "macos")]
+                                {
+                                    exited_video = guard.video_active;
+                                    guard.video_active = false;
+                                    guard.latest_video = None;
                                 }
 
                                 if stats_timer.elapsed() >= Duration::from_secs(1) {
@@ -390,7 +395,8 @@ impl ViewerSession {
                                 }
                             }
 
-                            if !is_occluded && (combined.is_some() || stats_updated) {
+                            if !is_occluded && (combined.is_some() || stats_updated || exited_video)
+                            {
                                 on_frame();
                             }
                         }

@@ -320,7 +320,9 @@ fn run_host_session<C, I, F>(
 
     const MAX_IN_FLIGHT: u32 = 3;
     const H264_ENTER_DIRTY_TILES: usize = 64;
-    const H264_SETTLE_IDLE: Duration = Duration::from_millis(250);
+    const H264_ENTER_STREAK: u8 = 3;
+    const H264_STREAK_WINDOW: Duration = Duration::from_millis(250);
+    const H264_SETTLE_IDLE: Duration = Duration::from_millis(500);
 
     let session_start = Instant::now();
     let mut encoder = TileEncoder::new();
@@ -332,6 +334,7 @@ fn run_host_session<C, I, F>(
     let mut h264_dims = (init_w, init_h);
     let mut h264_disabled = !client_supports_h264 || h264_encoder.is_none();
     let mut in_h264_mode = false;
+    let mut heavy_streak: u8 = 0;
     let mut force_h264_idr = false;
     let mut force_tile_keyframe = false;
     let mut last_heavy_motion = Instant::now() - H264_SETTLE_IDLE;
@@ -381,14 +384,20 @@ fn run_host_session<C, I, F>(
 
                 let dirty_tile_count =
                     estimate_dirty_tiles(frame.dirty_rects, frame.width, frame.height);
-                let heavy_motion = frame_id > 1 && dirty_tile_count >= H264_ENTER_DIRTY_TILES;
-                if heavy_motion {
+                if frame_id > 1 && dirty_tile_count >= H264_ENTER_DIRTY_TILES {
+                    if last_heavy_motion.elapsed() <= H264_STREAK_WINDOW {
+                        heavy_streak = heavy_streak.saturating_add(1);
+                    } else {
+                        heavy_streak = 1;
+                    }
                     last_heavy_motion = Instant::now();
+                } else {
+                    heavy_streak = 0;
                 }
 
                 let want_h264 = frame_id > 1
                     && h264_encoder.is_some()
-                    && (heavy_motion
+                    && (heavy_streak >= H264_ENTER_STREAK
                         || (in_h264_mode && last_heavy_motion.elapsed() < H264_SETTLE_IDLE));
 
                 let mut sent_h264 = false;
@@ -433,28 +442,44 @@ fn run_host_session<C, I, F>(
                             h264_encoder = None;
                             h264_disabled = true;
                             in_h264_mode = false;
+                            heavy_streak = 0;
                             force_tile_keyframe = true;
                         }
                     }
                 }
 
                 if !sent_h264 {
-                    if in_h264_mode {
-                        in_h264_mode = false;
-                        force_tile_keyframe = true;
-                    }
+                    let settling_from_h264 = in_h264_mode;
+                    in_h264_mode = false;
                     let force_key = frame_id == 1 || std::mem::take(&mut force_tile_keyframe);
-                    let tiles = encoder.encode_frame(
-                        frame.bgra,
-                        frame.stride_bytes,
-                        frame.width,
-                        frame.height,
-                        frame.move_rects,
-                        frame.dirty_rects,
-                        force_key,
-                    );
-                    if tiles.is_empty()
-                        && frame.move_rects.is_empty()
+                    let (tiles, move_rects): (Vec<_>, &[crate::protocol::MoveRect]) =
+                        if settling_from_h264 && !force_key {
+                            (
+                                encoder.encode_settle_frame(
+                                    frame.bgra,
+                                    frame.stride_bytes,
+                                    frame.width,
+                                    frame.height,
+                                ),
+                                &[],
+                            )
+                        } else {
+                            (
+                                encoder.encode_frame(
+                                    frame.bgra,
+                                    frame.stride_bytes,
+                                    frame.width,
+                                    frame.height,
+                                    frame.move_rects,
+                                    frame.dirty_rects,
+                                    force_key,
+                                ),
+                                frame.move_rects,
+                            )
+                        };
+                    if !settling_from_h264
+                        && tiles.is_empty()
+                        && move_rects.is_empty()
                         && last_sent.elapsed() < Duration::from_secs(1)
                     {
                         continue;
@@ -472,7 +497,7 @@ fn run_host_session<C, I, F>(
                         frame.height,
                         capture_us,
                         encode_us,
-                        frame.move_rects,
+                        move_rects,
                         &tiles,
                     );
                     if write_tx.send(pkt).is_err() {
@@ -483,47 +508,43 @@ fn run_host_session<C, I, F>(
                 }
             }
             Ok(None) => {
-                // Once motion stops after an H.264 burst, settle with a crisp lossless tile keyframe.
+                // Once motion stops after an H.264 burst, settle only changed tiles losslessly
+                // and always send FrameUpdate so the viewer switches back to the RGBA buffer.
                 if in_h264_mode
                     && last_heavy_motion.elapsed() >= H264_SETTLE_IDLE
                     && let Some(frame) = capturer.last_frame()
                 {
                     in_h264_mode = false;
                     force_tile_keyframe = false;
+                    heavy_streak = 0;
                     let t_enc = Instant::now();
                     let capture_us = session_start.elapsed().as_micros() as u64;
-                    let tiles = encoder.encode_frame(
+                    let tiles = encoder.encode_settle_frame(
                         frame.bgra,
                         frame.stride_bytes,
                         frame.width,
                         frame.height,
-                        &[],
-                        &[],
-                        true,
                     );
-                    if !tiles.is_empty() {
-                        last_sent = Instant::now();
-                        let encode_us =
-                            t_enc.elapsed().as_micros().min(u32::MAX as u128) as u32;
-                        let mut pkt = recycle_rx
-                            .try_recv()
-                            .unwrap_or_else(|_| Vec::with_capacity(128 * 1024));
-                        serialize_frame_update_into(
-                            &mut pkt,
-                            frame_id,
-                            frame.width,
-                            frame.height,
-                            capture_us,
-                            encode_us,
-                            &[],
-                            &tiles,
-                        );
-                        if write_tx.send(pkt).is_err() {
-                            break;
-                        }
-                        frames_in_sec = frames_in_sec.saturating_add(1);
-                        frame_id = frame_id.wrapping_add(1).max(1);
+                    last_sent = Instant::now();
+                    let encode_us = t_enc.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                    let mut pkt = recycle_rx
+                        .try_recv()
+                        .unwrap_or_else(|_| Vec::with_capacity(128 * 1024));
+                    serialize_frame_update_into(
+                        &mut pkt,
+                        frame_id,
+                        frame.width,
+                        frame.height,
+                        capture_us,
+                        encode_us,
+                        &[],
+                        &tiles,
+                    );
+                    if write_tx.send(pkt).is_err() {
+                        break;
                     }
+                    frames_in_sec = frames_in_sec.saturating_add(1);
+                    frame_id = frame_id.wrapping_add(1).max(1);
                 }
             }
             Err(_) => {

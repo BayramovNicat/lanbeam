@@ -332,6 +332,70 @@ impl TileEncoder {
             return Vec::new();
         }
 
+        self.run_encode_tasks(bgra, stride_bytes, width, height, cols, burst_mode)
+    }
+
+    /// Encodes only tiles whose pixel hash changed since the last tile-mode frame
+    /// (plus any previously lossy tiles) using crisp/lossless settings.
+    /// Used when settling out of H.264 back onto the lossless tile framebuffer.
+    pub fn encode_settle_frame(
+        &mut self,
+        bgra: &[u8],
+        stride_bytes: usize,
+        width: u16,
+        height: u16,
+    ) -> Vec<EncodedTile> {
+        if width == 0 || height == 0 {
+            return Vec::new();
+        }
+        let cols = (width as usize).div_ceil(TILE_SIZE);
+        let rows = (height as usize).div_ceil(TILE_SIZE);
+        let total = cols * rows;
+
+        if self.width != width || self.height != height || self.prev_hashes.len() != total {
+            return self.encode_frame(bgra, stride_bytes, width, height, &[], &[], true);
+        }
+
+        let hashes: Vec<u64> = if total >= PARALLEL_HASH_THRESHOLD {
+            (0..total)
+                .into_par_iter()
+                .map(|idx| tile_hash(bgra, stride_bytes, width, height, idx % cols, idx / cols))
+                .collect()
+        } else {
+            (0..total)
+                .map(|idx| tile_hash(bgra, stride_bytes, width, height, idx % cols, idx / cols))
+                .collect()
+        };
+
+        self.tasks.clear();
+        for (idx, new_hash) in hashes.into_iter().enumerate() {
+            if new_hash != self.prev_hashes[idx] || self.lossy_tiles[idx] {
+                self.prev_hashes[idx] = new_hash;
+                self.tasks.push(TileTask {
+                    tx: idx % cols,
+                    ty: idx / cols,
+                    idx,
+                    force_lossless: self.lossy_tiles[idx],
+                });
+            }
+        }
+
+        if self.tasks.is_empty() {
+            return Vec::new();
+        }
+
+        self.run_encode_tasks(bgra, stride_bytes, width, height, cols, false)
+    }
+
+    fn run_encode_tasks(
+        &mut self,
+        bgra: &[u8],
+        stride_bytes: usize,
+        width: u16,
+        height: u16,
+        cols: usize,
+        burst_mode: bool,
+    ) -> Vec<EncodedTile> {
         let params = if burst_mode {
             EncodeParams {
                 lz4_max_bytes: LZ4_MAX_BYTES_BURST,
@@ -1201,5 +1265,53 @@ mod tests {
         assert!(nv12[21] > 230, "expected high Cr for pure red, got {}", nv12[21]);
         // Bottom-right blue UV
         assert!(nv12[22] > 230, "expected high Cb for pure blue, got {}", nv12[22]);
+    }
+
+    #[test]
+    fn settle_frame_only_encodes_changed_tiles() {
+        let w = 256u16;
+        let h = 256u16;
+        let stride = w as usize * 4;
+        let mut bgra = vec![0u8; stride * h as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = y * stride + x * 4;
+                bgra[off] = ((x / 16) * 32) as u8;
+                bgra[off + 1] = ((y / 16) * 32) as u8;
+                bgra[off + 2] = (((x / 32) ^ (y / 32)) * 32) as u8;
+                bgra[off + 3] = 255;
+            }
+        }
+
+        let mut enc = TileEncoder::new();
+        let mut dec = TileDecoder::new();
+        let mut fb = vec![0u32; w as usize * h as usize];
+
+        let key = enc.encode_frame(&bgra, stride, w, h, &[], &[], true);
+        assert_eq!(key.len(), 16);
+        dec.decode_tiles(&key, &mut fb, w, h);
+
+        // Simulate changes happening during H.264 without calling encode_frame:
+        // modify only a small 16x16 patch inside tile (1, 1).
+        for y in 70..86 {
+            for x in 70..86 {
+                let off = y * stride + x * 4;
+                bgra[off] = 10;
+                bgra[off + 1] = 240;
+                bgra[off + 2] = 200;
+            }
+        }
+
+        let settled = enc.encode_settle_frame(&bgra, stride, w, h);
+        assert_eq!(settled.len(), 1, "only the modified tile should be encoded");
+        assert_eq!((settled[0].tx, settled[0].ty), (1, 1));
+        dec.decode_tiles(&settled, &mut fb, w, h);
+
+        for (i, &got) in fb.iter().enumerate() {
+            let off = i * 4;
+            let expected =
+                ((bgra[off + 2] as u32) << 16) | ((bgra[off + 1] as u32) << 8) | (bgra[off] as u32);
+            assert_eq!(got, expected, "pixel {i} mismatch after settle_frame");
+        }
     }
 }
