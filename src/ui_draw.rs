@@ -1,4 +1,5 @@
 use crate::codec::DirtyBounds;
+use std::cell::RefCell;
 
 #[derive(Debug, Clone, Copy)]
 pub struct UiRect {
@@ -187,6 +188,7 @@ pub fn compute_viewport(
     }
 }
 
+#[allow(dead_code)]
 pub fn fill_letterbox(buf: &mut [u32], bw: usize, bh: usize, vp: UiRect, color: u32) {
     let w = bw as i32;
     let h = bh as i32;
@@ -282,8 +284,24 @@ pub fn blit_scaled_xrgb(
     let max_sx = (src_w - 1) as isize;
     let max_sy = (src_h - 1) as isize;
 
-    let x_taps: Vec<([usize; 4], [i32; 4])> = (dx0..dx1)
-        .map(|dx| {
+    struct CatmullScratch {
+        x_taps: Vec<([usize; 4], [i32; 4])>,
+        cache_rows: [Vec<u32>; 4],
+    }
+    thread_local! {
+        static SCRATCH: RefCell<CatmullScratch> = const {
+            RefCell::new(CatmullScratch {
+                x_taps: Vec::new(),
+                cache_rows: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            })
+        };
+    }
+
+    SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        s.x_taps.clear();
+        s.x_taps.reserve(out_w);
+        for dx in dx0..dx1 {
             let dst_rel = (dx as i32 - vp.x) as f64;
             let src_f = ((dst_rel + 0.5) * (src_w as f64) / (vp_w as f64)) - 0.5;
             let base = src_f.floor() as isize;
@@ -294,88 +312,87 @@ pub fn blit_scaled_xrgb(
                 (base + 1).clamp(0, max_sx) as usize,
                 (base + 2).clamp(0, max_sx) as usize,
             ];
-            (idx, catmull_rom_weights(t))
-        })
-        .collect();
+            s.x_taps.push((idx, catmull_rom_weights(t)));
+        }
 
-    // 4-slot ring buffer indexed by (sy & 3). Any 4 consecutive source rows map to distinct slots.
-    let mut cache_sy = [usize::MAX; 4];
-    let mut cache_rows: [Vec<u32>; 4] = [
-        vec![0u32; out_w],
-        vec![0u32; out_w],
-        vec![0u32; out_w],
-        vec![0u32; out_w],
-    ];
+        // 4-slot ring buffer indexed by (sy & 3). Any 4 consecutive source rows map to distinct slots.
+        let mut cache_sy = [usize::MAX; 4];
+        for r in &mut s.cache_rows {
+            r.resize(out_w, 0);
+        }
 
-    for dy in dy0..dy1 {
-        let dst_rel = (dy as i32 - vp.y) as f64;
-        let src_f = ((dst_rel + 0.5) * (src_h as f64) / (vp_h as f64)) - 0.5;
-        let base = src_f.floor() as isize;
-        let t = (src_f - base as f64).clamp(0.0, 1.0);
-        let ys = [
-            (base - 1).clamp(0, max_sy) as usize,
-            base.clamp(0, max_sy) as usize,
-            (base + 1).clamp(0, max_sy) as usize,
-            (base + 2).clamp(0, max_sy) as usize,
-        ];
-        let wy = catmull_rom_weights(t);
+        let CatmullScratch { x_taps, cache_rows } = &mut *s;
 
-        for &sy in &ys {
-            let slot = sy & 3;
-            if cache_sy[slot] != sy {
-                resample_row_catmull_rom(
-                    &src[sy * src_w..(sy + 1) * src_w],
-                    &x_taps,
-                    &mut cache_rows[slot],
-                );
-                cache_sy[slot] = sy;
+        for dy in dy0..dy1 {
+            let dst_rel = (dy as i32 - vp.y) as f64;
+            let src_f = ((dst_rel + 0.5) * (src_h as f64) / (vp_h as f64)) - 0.5;
+            let base = src_f.floor() as isize;
+            let t = (src_f - base as f64).clamp(0.0, 1.0);
+            let ys = [
+                (base - 1).clamp(0, max_sy) as usize,
+                base.clamp(0, max_sy) as usize,
+                (base + 1).clamp(0, max_sy) as usize,
+                (base + 2).clamp(0, max_sy) as usize,
+            ];
+            let wy = catmull_rom_weights(t);
+
+            for &sy in &ys {
+                let slot = sy & 3;
+                if cache_sy[slot] != sy {
+                    resample_row_catmull_rom(
+                        &src[sy * src_w..(sy + 1) * src_w],
+                        x_taps,
+                        &mut cache_rows[slot],
+                    );
+                    cache_sy[slot] = sy;
+                }
+            }
+
+            let dst_start = dy * win_w + dx0;
+            let dst_row = &mut dst[dst_start..dst_start + out_w];
+            if wy == [0, 256, 0, 0] {
+                dst_row.copy_from_slice(&cache_rows[ys[1] & 3][..out_w]);
+                continue;
+            }
+
+            let r0 = &cache_rows[ys[0] & 3];
+            let r1 = &cache_rows[ys[1] & 3];
+            let r2 = &cache_rows[ys[2] & 3];
+            let r3 = &cache_rows[ys[3] & 3];
+            let (wy0, wy1, wy2, wy3) = (wy[0], wy[1], wy[2], wy[3]);
+
+            for x in 0..out_w {
+                let p0 = r0[x];
+                let p1 = r1[x];
+                let p2 = r2[x];
+                let p3 = r3[x];
+
+                let r = ((((p0 >> 16) & 0xFF) as i32 * wy0
+                    + ((p1 >> 16) & 0xFF) as i32 * wy1
+                    + ((p2 >> 16) & 0xFF) as i32 * wy2
+                    + ((p3 >> 16) & 0xFF) as i32 * wy3
+                    + 128)
+                    >> 8)
+                    .clamp(0, 255) as u32;
+                let g = ((((p0 >> 8) & 0xFF) as i32 * wy0
+                    + ((p1 >> 8) & 0xFF) as i32 * wy1
+                    + ((p2 >> 8) & 0xFF) as i32 * wy2
+                    + ((p3 >> 8) & 0xFF) as i32 * wy3
+                    + 128)
+                    >> 8)
+                    .clamp(0, 255) as u32;
+                let b = (((p0 & 0xFF) as i32 * wy0
+                    + (p1 & 0xFF) as i32 * wy1
+                    + (p2 & 0xFF) as i32 * wy2
+                    + (p3 & 0xFF) as i32 * wy3
+                    + 128)
+                    >> 8)
+                    .clamp(0, 255) as u32;
+
+                dst_row[x] = (r << 16) | (g << 8) | b;
             }
         }
-
-        let dst_start = dy * win_w + dx0;
-        let dst_row = &mut dst[dst_start..dst_start + out_w];
-        if wy == [0, 256, 0, 0] {
-            dst_row.copy_from_slice(&cache_rows[ys[1] & 3]);
-            continue;
-        }
-
-        let r0 = &cache_rows[ys[0] & 3];
-        let r1 = &cache_rows[ys[1] & 3];
-        let r2 = &cache_rows[ys[2] & 3];
-        let r3 = &cache_rows[ys[3] & 3];
-        let (wy0, wy1, wy2, wy3) = (wy[0], wy[1], wy[2], wy[3]);
-
-        for x in 0..out_w {
-            let p0 = r0[x];
-            let p1 = r1[x];
-            let p2 = r2[x];
-            let p3 = r3[x];
-
-            let r = ((((p0 >> 16) & 0xFF) as i32 * wy0
-                + ((p1 >> 16) & 0xFF) as i32 * wy1
-                + ((p2 >> 16) & 0xFF) as i32 * wy2
-                + ((p3 >> 16) & 0xFF) as i32 * wy3
-                + 128)
-                >> 8)
-                .clamp(0, 255) as u32;
-            let g = ((((p0 >> 8) & 0xFF) as i32 * wy0
-                + ((p1 >> 8) & 0xFF) as i32 * wy1
-                + ((p2 >> 8) & 0xFF) as i32 * wy2
-                + ((p3 >> 8) & 0xFF) as i32 * wy3
-                + 128)
-                >> 8)
-                .clamp(0, 255) as u32;
-            let b = (((p0 & 0xFF) as i32 * wy0
-                + (p1 & 0xFF) as i32 * wy1
-                + (p2 & 0xFF) as i32 * wy2
-                + (p3 & 0xFF) as i32 * wy3
-                + 128)
-                >> 8)
-                .clamp(0, 255) as u32;
-
-            dst_row[x] = (r << 16) | (g << 8) | b;
-        }
-    }
+    });
 }
 
 #[inline]
@@ -427,40 +444,6 @@ fn resample_row_catmull_rom(src_row: &[u32], x_taps: &[([usize; 4], [i32; 4])], 
             .clamp(0, 255) as u32;
 
         *d = (r << 16) | (g << 8) | b;
-    }
-}
-
-pub fn draw_cursor_overlay(buf: &mut [u32], bw: usize, bh: usize, cx: i32, cy: i32) {
-    const ARROW: [&str; 12] = [
-        "X...........",
-        "XX..........",
-        "XOX.........",
-        "XOOX........",
-        "XOOOX.......",
-        "XOOOOX......",
-        "XOOOOOX.....",
-        "XOOOOOOX....",
-        "XOOOOOXX....",
-        "XOOXOOX.....",
-        "XOX.XOOX....",
-        "XX...XX.....",
-    ];
-    for (dy, row) in ARROW.iter().enumerate() {
-        let py = cy + dy as i32;
-        if py < 0 || py >= bh as i32 {
-            continue;
-        }
-        for (dx, ch) in row.bytes().enumerate() {
-            let px = cx + dx as i32;
-            if px < 0 || px >= bw as i32 {
-                continue;
-            }
-            match ch {
-                b'X' => buf[py as usize * bw + px as usize] = 0x0010_1010,
-                b'O' => buf[py as usize * bw + px as usize] = 0x00FF_FFFF,
-                _ => {}
-            }
-        }
     }
 }
 

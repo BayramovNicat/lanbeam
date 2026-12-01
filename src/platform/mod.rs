@@ -7,9 +7,10 @@ pub mod macos;
 #[cfg(not(target_os = "windows"))]
 pub mod other;
 
-use crate::protocol::{ClipboardFormat, MouseBtn};
+use crate::protocol::{ClipboardFormat, MouseBtn, MoveRect};
+use socket2::SockRef;
 use std::io;
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::{Ipv4Addr, TcpStream, UdpSocket};
 use winit::keyboard::KeyCode;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,10 +42,36 @@ pub struct CapturedFrame<'a> {
     pub height: u16,
     pub stride_bytes: usize,
     pub bgra: &'a [u8],
+    pub move_rects: &'a [MoveRect],
     pub dirty_rects: &'a [Rect],
-    pub cursor_x: u16,
-    pub cursor_y: u16,
-    pub cursor_visible: bool,
+}
+
+pub fn tune_tcp_stream(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let sock = SockRef::from(stream);
+    let _ = sock.set_send_buffer_size(2 * 1024 * 1024);
+    let _ = sock.set_recv_buffer_size(2 * 1024 * 1024);
+}
+
+pub struct HighResTimerGuard;
+
+impl HighResTimerGuard {
+    pub fn new() -> Self {
+        #[cfg(target_os = "windows")]
+        unsafe {
+            let _ = ::windows::Win32::Media::timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        unsafe {
+            let _ = ::windows::Win32::Media::timeEndPeriod(1);
+        }
+    }
 }
 
 pub trait ScreenCapturer: Send {

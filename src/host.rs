@@ -1,12 +1,13 @@
 use crate::codec::TileEncoder;
 use crate::platform::{self, ClipboardPayload, InputInjector, ScreenCapturer};
 use crate::protocol::{
-    ClientMsg, ServerMsg, read_client_msg, write_server_msg,
+    ClientMsg, PROTOCOL_VERSION, ServerMsg, read_client_msg, serialize_frame_update_into,
+    serialize_server_msg_into, write_server_msg,
 };
-use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
+use std::io::{self, Write};
+use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -58,7 +59,7 @@ impl HostService {
                     match listener.accept() {
                         Ok((stream, addr)) => {
                             let _ = stream.set_nonblocking(false);
-                            let _ = stream.set_nodelay(true);
+                            platform::tune_tcp_stream(&stream);
                             let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
 
                             set_status(
@@ -144,9 +145,11 @@ fn run_host_session<C, I, F>(
     I: Fn() -> Box<dyn InputInjector>,
     F: Fn(),
 {
+    let _timer_guard = platform::HighResTimerGuard::new();
+
     let mut r_scratch = Vec::new();
     match read_client_msg(&mut stream, &mut r_scratch) {
-        Ok(ClientMsg::Hello { .. }) => {}
+        Ok(ClientMsg::Hello { version }) if version == PROTOCOL_VERSION => {}
         _ => return,
     }
 
@@ -177,15 +180,50 @@ fn run_host_session<C, I, F>(
     let Ok(mut reader_stream) = stream.try_clone() else {
         return;
     };
+    let Ok(shutdown_stream) = stream.try_clone() else {
+        return;
+    };
 
     let session_stop = Arc::new(AtomicBool::new(false));
-    let acked_frame = Arc::new(AtomicU32::new(0));
+    let ack_state = Arc::new((Mutex::new(0u32), Condvar::new()));
     let screen_dims = Arc::new(AtomicU32::new(((init_w as u32) << 16) | (init_h as u32)));
     let last_clip_seq = Arc::new(AtomicU64::new(platform::clipboard_change_count()));
+    let bytes_sent = Arc::new(AtomicU64::new(0));
+
+    let (write_tx, write_rx) = mpsc::sync_channel::<Vec<u8>>(2);
+    let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(3);
+    for _ in 0..3 {
+        let _ = recycle_tx.try_send(Vec::with_capacity(128 * 1024));
+    }
+
+    // Dedicated writer thread overlaps socket writes with next frame capture & encode.
+    let w_stop = Arc::clone(&session_stop);
+    let w_ack = Arc::clone(&ack_state);
+    let w_bytes = Arc::clone(&bytes_sent);
+    let writer_thread = thread::Builder::new()
+        .name("host-writer".into())
+        .spawn(move || {
+            while let Ok(buf) = write_rx.recv() {
+                if w_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let len = buf.len() as u64;
+                if stream.write_all(&buf).is_err() {
+                    w_stop.store(true, Ordering::Relaxed);
+                    w_ack.1.notify_all();
+                    break;
+                }
+                w_bytes.fetch_add(len, Ordering::Relaxed);
+                let _ = recycle_tx.try_send(buf);
+            }
+            w_stop.store(true, Ordering::Relaxed);
+            w_ack.1.notify_all();
+        })
+        .ok();
 
     let r_stop = Arc::clone(&session_stop);
     let r_global = Arc::clone(global_stop);
-    let r_ack = Arc::clone(&acked_frame);
+    let r_ack = Arc::clone(&ack_state);
     let r_dims = Arc::clone(&screen_dims);
     let r_clip_seq = Arc::clone(&last_clip_seq);
     let mut injector = injector_factory();
@@ -196,8 +234,13 @@ fn run_host_session<C, I, F>(
             let mut scratch = Vec::new();
             while !r_stop.load(Ordering::Relaxed) && !r_global.load(Ordering::Relaxed) {
                 match read_client_msg(&mut reader_stream, &mut scratch) {
-                    Ok(ClientMsg::FrameAck { frame_id }) => {
-                        r_ack.store(frame_id, Ordering::Relaxed);
+                    Ok(ClientMsg::FrameAck { frame_id, .. }) => {
+                        if let Ok(mut guard) = r_ack.0.lock() {
+                            if frame_id > *guard || (*guard).wrapping_sub(frame_id) > 0x8000_0000 {
+                                *guard = frame_id;
+                            }
+                            r_ack.1.notify_one();
+                        }
                     }
                     Ok(ClientMsg::MouseMove { x, y }) => {
                         let packed = r_dims.load(Ordering::Relaxed);
@@ -232,78 +275,114 @@ fn run_host_session<C, I, F>(
             }
             injector.release_all();
             r_stop.store(true, Ordering::Relaxed);
+            r_ack.1.notify_all();
         })
         .ok();
 
-    let mut encoder = TileEncoder::new();
-    let mut frame_id: u32 = 1;
-    let mut last_cursor = (0u16, 0u16, false);
-    let mut last_sent = Instant::now();
-    let mut stats_timer = Instant::now();
-    let mut clip_poll_timer = Instant::now();
-    let mut frames_in_sec: u16 = 0;
-    let mut bytes_in_sec: u64 = 0;
-
-    while !session_stop.load(Ordering::Relaxed) && !global_stop.load(Ordering::Relaxed) {
-        if clip_poll_timer.elapsed() >= Duration::from_millis(300) {
-            clip_poll_timer = Instant::now();
-            let seq = platform::clipboard_change_count();
-            if seq != 0 && seq != last_clip_seq.load(Ordering::Relaxed) {
-                last_clip_seq.store(seq, Ordering::Relaxed);
-                if let Some(payload) = platform::read_clipboard() {
-                    let msg = ServerMsg::ClipboardSet {
-                        format: payload.format,
-                        data: payload.data,
-                    };
-                    if write_server_msg(&mut stream, &msg, &mut w_scratch).is_err() {
-                        break;
+    // Offload clipboard polling so OpenClipboard retries & LZ4 image compression never stall video.
+    let c_stop = Arc::clone(&session_stop);
+    let c_global = Arc::clone(global_stop);
+    let c_seq = Arc::clone(&last_clip_seq);
+    let c_tx = write_tx.clone();
+    let clipboard_thread = thread::Builder::new()
+        .name("host-clipboard".into())
+        .spawn(move || {
+            let mut last_check = Instant::now();
+            while !c_stop.load(Ordering::Relaxed) && !c_global.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(50));
+                if last_check.elapsed() < Duration::from_millis(300) {
+                    continue;
+                }
+                last_check = Instant::now();
+                let seq = platform::clipboard_change_count();
+                if seq != 0 && seq != c_seq.load(Ordering::Relaxed) {
+                    c_seq.store(seq, Ordering::Relaxed);
+                    if let Some(payload) = platform::read_clipboard() {
+                        let msg = ServerMsg::ClipboardSet {
+                            format: payload.format,
+                            data: payload.data,
+                        };
+                        let mut buf = Vec::with_capacity(payload_hint(&msg));
+                        serialize_server_msg_into(&mut buf, &msg);
+                        if c_tx.send(buf).is_err() {
+                            break;
+                        }
                     }
                 }
             }
+        })
+        .ok();
+
+    const MAX_IN_FLIGHT: u32 = 3;
+    let session_start = Instant::now();
+    let mut encoder = TileEncoder::new();
+    let mut frame_id: u32 = 1;
+    let mut last_sent = Instant::now();
+    let mut stats_timer = Instant::now();
+    let mut frames_in_sec: u16 = 0;
+
+    while !session_stop.load(Ordering::Relaxed) && !global_stop.load(Ordering::Relaxed) {
+        {
+            let (lock, cvar) = &*ack_state;
+            if let Ok(mut acked) = lock.lock() {
+                while frame_id.saturating_sub(*acked) > MAX_IN_FLIGHT
+                    && !session_stop.load(Ordering::Relaxed)
+                    && !global_stop.load(Ordering::Relaxed)
+                {
+                    let Ok((g, _)) = cvar.wait_timeout(acked, Duration::from_millis(25)) else {
+                        break;
+                    };
+                    acked = g;
+                }
+            }
         }
-        // Bounded 2-frame in-flight window prevents Wi-Fi TCP bufferbloat.
-        let acked = acked_frame.load(Ordering::Relaxed);
-        if frame_id.saturating_sub(acked) > 2 {
-            thread::sleep(Duration::from_millis(2));
-            continue;
+        if session_stop.load(Ordering::Relaxed) || global_stop.load(Ordering::Relaxed) {
+            break;
         }
 
         match capturer.acquire_frame(16) {
             Ok(Some(frame)) => {
+                let t_enc = Instant::now();
+                let capture_us = session_start.elapsed().as_micros() as u64;
                 screen_dims.store(
                     ((frame.width as u32) << 16) | (frame.height as u32),
                     Ordering::Relaxed,
                 );
                 let force_key = frame_id == 1;
-                let tiles = encoder.encode_dirty_rects(
+                let tiles = encoder.encode_frame(
                     frame.bgra,
                     frame.stride_bytes,
                     frame.width,
                     frame.height,
+                    frame.move_rects,
                     frame.dirty_rects,
                     force_key,
                 );
-                let cursor_now = (frame.cursor_x, frame.cursor_y, frame.cursor_visible);
-                let cursor_changed = cursor_now != last_cursor;
-                if tiles.is_empty() && !cursor_changed && last_sent.elapsed() < Duration::from_secs(1) {
+                if tiles.is_empty()
+                    && frame.move_rects.is_empty()
+                    && last_sent.elapsed() < Duration::from_secs(1)
+                {
                     continue;
                 }
-                last_cursor = cursor_now;
                 last_sent = Instant::now();
+                let encode_us = t_enc.elapsed().as_micros().min(u32::MAX as u128) as u32;
 
-                let msg = ServerMsg::FrameUpdate {
+                let mut pkt = recycle_rx
+                    .try_recv()
+                    .unwrap_or_else(|_| Vec::with_capacity(128 * 1024));
+                serialize_frame_update_into(
+                    &mut pkt,
                     frame_id,
-                    width: frame.width,
-                    height: frame.height,
-                    cursor_x: frame.cursor_x,
-                    cursor_y: frame.cursor_y,
-                    cursor_visible: frame.cursor_visible,
-                    tiles,
-                };
-                if write_server_msg(&mut stream, &msg, &mut w_scratch).is_err() {
+                    frame.width,
+                    frame.height,
+                    capture_us,
+                    encode_us,
+                    frame.move_rects,
+                    &tiles,
+                );
+                if write_tx.send(pkt).is_err() {
                     break;
                 }
-                bytes_in_sec += w_scratch.len() as u64;
                 frames_in_sec = frames_in_sec.saturating_add(1);
                 frame_id = frame_id.wrapping_add(1).max(1);
             }
@@ -314,7 +393,8 @@ fn run_host_session<C, I, F>(
         }
 
         if stats_timer.elapsed() >= Duration::from_secs(1) {
-            let kbps = ((bytes_in_sec * 8) / 1000) as u32;
+            let bytes = bytes_sent.swap(0, Ordering::Relaxed);
+            let kbps = ((bytes * 8) / 1000) as u32;
             set_status(
                 status,
                 HostStatus::Streaming {
@@ -325,14 +405,28 @@ fn run_host_session<C, I, F>(
                 on_status,
             );
             frames_in_sec = 0;
-            bytes_in_sec = 0;
             stats_timer = Instant::now();
         }
     }
 
     session_stop.store(true, Ordering::Relaxed);
-    let _ = stream.shutdown(std::net::Shutdown::Both);
+    ack_state.1.notify_all();
+    drop(write_tx);
+    let _ = shutdown_stream.shutdown(Shutdown::Both);
+    if let Some(h) = clipboard_thread {
+        let _ = h.join();
+    }
+    if let Some(h) = writer_thread {
+        let _ = h.join();
+    }
     if let Some(h) = input_thread {
         let _ = h.join();
+    }
+}
+
+fn payload_hint(msg: &ServerMsg) -> usize {
+    match msg {
+        ServerMsg::ClipboardSet { data, .. } => data.len() + 16,
+        _ => 256,
     }
 }

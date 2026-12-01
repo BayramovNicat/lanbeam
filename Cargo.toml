@@ -13,17 +13,37 @@ LegalCopyright = "Copyright (c) 2026 BayramovNicat (MIT License)"
 
 [dependencies]
 winit = "0.30"
-softbuffer = "0.4"
-lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
+lz4_flex = "0.11"
 jpeg-encoder = "0.6"
 zune-jpeg = "0.4"
 socket2 = { version = "0.5", features = ["all"] }
+rayon = "1.10"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+softbuffer = "0.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSDictionary", "NSString", "NSGeometry"] }
-objc2-app-kit = { version = "0.3", features = ["block2", "NSEvent", "NSPasteboard", "NSImage", "NSBitmapImageRep", "NSImageRep", "NSGraphics"] }
+objc2-app-kit = { version = "0.3", features = ["block2", "NSEvent", "NSPasteboard", "NSImage", "NSBitmapImageRep", "NSImageRep", "NSGraphics", "NSView"] }
+objc2-quartz-core = { version = "0.3", features = ["CALayer", "CAMetalLayer", "objc2-metal"] }
+objc2-metal = { version = "0.3", features = [
+    "MTLDevice",
+    "MTLCommandQueue",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPipeline",
+    "MTLLibrary",
+    "MTLTexture",
+    "MTLResource",
+    "MTLPixelFormat",
+    "MTLTypes",
+    "MTLRenderPass",
+    "MTLDrawable",
+] }
+raw-window-handle = "0.6"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 tray-icon = "0.27"
@@ -34,6 +54,7 @@ windows = { version = "0.61", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Media",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_SystemInformation",

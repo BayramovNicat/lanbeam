@@ -16,9 +16,10 @@ mod protocol;
 #[path = "../src/viewer.rs"]
 mod viewer;
 
+use codec::apply_move_rects_bgra;
 use host::HostService;
 use platform::{CapturedFrame, InputInjector, Rect, ScreenCapturer};
-use protocol::MouseBtn;
+use protocol::{MouseBtn, MoveRect};
 use viewer::ViewerSession;
 
 struct MockCapturer {
@@ -26,17 +27,27 @@ struct MockCapturer {
     h: u16,
     bgra: Vec<u8>,
     dirty: Vec<Rect>,
-    sent_once: bool,
+    moves: Vec<MoveRect>,
+    frame_step: u8,
 }
 
 impl MockCapturer {
     fn new(w: u16, h: u16) -> Self {
         let mut bgra = vec![0u8; w as usize * h as usize * 4];
-        for px in bgra.as_chunks_mut::<4>().0 {
-            px[0] = 10;  // B
-            px[1] = 200; // G
-            px[2] = 30;  // R
-            px[3] = 255;
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = (y * w as usize + x) * 4;
+                if y >= 32 {
+                    bgra[off] = 90;  // B
+                    bgra[off + 1] = 150; // G
+                    bgra[off + 2] = 210; // R
+                } else {
+                    bgra[off] = 10;  // B
+                    bgra[off + 1] = 200; // G
+                    bgra[off + 2] = 30;  // R
+                }
+                bgra[off + 3] = 255;
+            }
         }
         Self {
             w,
@@ -48,7 +59,8 @@ impl MockCapturer {
                 right: w as i32,
                 bottom: h as i32,
             }],
-            sent_once: false,
+            moves: Vec::new(),
+            frame_step: 0,
         }
     }
 }
@@ -59,21 +71,43 @@ impl ScreenCapturer for MockCapturer {
     }
 
     fn acquire_frame(&mut self, timeout_ms: u32) -> io::Result<Option<CapturedFrame<'_>>> {
-        if self.sent_once {
-            std::thread::sleep(Duration::from_millis(timeout_ms.min(10) as u64));
-            return Ok(None);
+        if self.frame_step == 0 {
+            self.frame_step = 1;
+            return Ok(Some(CapturedFrame {
+                width: self.w,
+                height: self.h,
+                stride_bytes: self.w as usize * 4,
+                bgra: &self.bgra,
+                move_rects: &self.moves,
+                dirty_rects: &self.dirty,
+            }));
         }
-        self.sent_once = true;
-        Ok(Some(CapturedFrame {
-            width: self.w,
-            height: self.h,
-            stride_bytes: self.w as usize * 4,
-            bgra: &self.bgra,
-            dirty_rects: &self.dirty,
-            cursor_x: 32,
-            cursor_y: 16,
-            cursor_visible: true,
-        }))
+        if self.frame_step == 1 {
+            // Second frame: MoveRect scrolls bottom half (y=32..64) up to y=0..32!
+            self.frame_step = 2;
+            let mr = MoveRect {
+                src_x: 0,
+                src_y: 32,
+                dst_x: 0,
+                dst_y: 0,
+                width: self.w,
+                height: 32,
+            };
+            apply_move_rects_bgra(&mut self.bgra, self.w as usize * 4, self.w, self.h, &[mr]);
+            self.moves.clear();
+            self.moves.push(mr);
+            self.dirty.clear();
+            return Ok(Some(CapturedFrame {
+                width: self.w,
+                height: self.h,
+                stride_bytes: self.w as usize * 4,
+                bgra: &self.bgra,
+                move_rects: &self.moves,
+                dirty_rects: &self.dirty,
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(timeout_ms.min(10) as u64));
+        Ok(None)
     }
 }
 
@@ -122,22 +156,20 @@ fn loopback_host_and_viewer_stream_and_input() {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let viewer = ViewerSession::connect(addr, || {}).expect("viewer connects");
 
-    // Wait up to 2s for first decoded frame
+    // Wait up to 2s for MoveRect frame to update pixel (0,0) to (210, 150, 90)
+    let expected_moved = (210 << 16) | (150 << 8) | 90;
     let start = Instant::now();
-    let mut got_pixel = false;
+    let mut got_moved_pixel = false;
     while start.elapsed() < Duration::from_secs(2) {
         if let Ok(fb) = viewer.fb.lock()
-            && fb.pixels.first().copied() == Some((30 << 16) | (200 << 8) | 10)
+            && fb.pixels.first().copied() == Some(expected_moved)
         {
-            got_pixel = true;
-            assert_eq!(fb.cursor_x, 32);
-            assert_eq!(fb.cursor_y, 16);
-            assert!(fb.cursor_visible);
+            got_moved_pixel = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(got_pixel, "expected decoded frame pixel");
+    assert!(got_moved_pixel, "expected initial + MoveRect decoded frame pixel");
 
     // Send mouse + key down, then disconnect and verify release_all runs.
     viewer.send_mouse_move(77, 44);

@@ -11,8 +11,6 @@ pub struct DemoCapturer {
     dirty: Vec<Rect>,
     tick: u64,
     last_frame: Instant,
-    cursor_x: u16,
-    cursor_y: u16,
 }
 
 impl DemoCapturer {
@@ -40,9 +38,7 @@ impl DemoCapturer {
                 bottom: height as i32,
             }],
             tick: 0,
-            last_frame: Instant::now() - Duration::from_millis(33),
-            cursor_x: 640,
-            cursor_y: 360,
+            last_frame: Instant::now() - Duration::from_millis(16),
         }
     }
 }
@@ -53,7 +49,7 @@ impl ScreenCapturer for DemoCapturer {
     }
 
     fn acquire_frame(&mut self, timeout_ms: u32) -> io::Result<Option<CapturedFrame<'_>>> {
-        let target = Duration::from_millis(33);
+        let target = Duration::from_millis(16);
         let elapsed = self.last_frame.elapsed();
         if elapsed < target {
             let wait = (target - elapsed).min(Duration::from_millis(timeout_ms as u64));
@@ -115,18 +111,13 @@ impl ScreenCapturer for DemoCapturer {
             });
         }
 
-        self.cursor_x = (bx + bw / 2) as u16;
-        self.cursor_y = (by + bh / 2) as u16;
-
         Ok(Some(CapturedFrame {
             width: self.width,
             height: self.height,
             stride_bytes: w * 4,
             bgra: &self.bgra,
+            move_rects: &[],
             dirty_rects: &self.dirty,
-            cursor_x: self.cursor_x,
-            cursor_y: self.cursor_y,
-            cursor_visible: true,
         }))
     }
 }

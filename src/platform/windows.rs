@@ -1,6 +1,8 @@
+use crate::codec::apply_move_rects_bgra;
 use crate::platform::{CapturedFrame, ClipboardPayload, InputInjector, Rect, ScreenCapturer};
 use crate::protocol::{
-    ClipboardFormat, MAX_CLIPBOARD_BYTES, MouseBtn, decode_clipboard_image, encode_clipboard_image,
+    ClipboardFormat, MAX_CLIPBOARD_BYTES, MouseBtn, MoveRect, decode_clipboard_image,
+    encode_clipboard_image,
 };
 use std::collections::HashSet;
 use std::io;
@@ -14,8 +16,9 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter,
-    IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_MOVE_RECT, IDXGIAdapter, IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication,
+    IDXGIResource,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_BITFIELDS, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap,
@@ -41,9 +44,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CURSOR_SHOWING, CURSORINFO, CreateWindowExW, GetCursorInfo, GetSystemMetrics, HWND_MESSAGE,
-    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, WINDOW_EX_STYLE, WINDOW_STYLE,
+    CreateWindowExW, GetSystemMetrics, HWND_MESSAGE, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 use windows::core::{Interface, w};
 
@@ -76,6 +78,8 @@ pub struct DxgiCapturer {
     width: u16,
     height: u16,
     bgra: Vec<u8>,
+    raw_moves: Vec<DXGI_OUTDUPL_MOVE_RECT>,
+    moves: Vec<MoveRect>,
     raw_dirty: Vec<RECT>,
     dirty: Vec<Rect>,
     first_frame: bool,
@@ -111,6 +115,8 @@ impl DxgiCapturer {
                 width,
                 height,
                 bgra: vec![0u8; width as usize * height as usize * 4],
+                raw_moves: vec![DXGI_OUTDUPL_MOVE_RECT::default(); 64],
+                moves: Vec::with_capacity(64),
                 raw_dirty: vec![RECT::default(); 64],
                 dirty: Vec::with_capacity(64),
                 first_frame: true,
@@ -212,8 +218,57 @@ impl ScreenCapturer for DxgiCapturer {
             };
 
             self.dirty.clear();
+            self.moves.clear();
             let mut copy_full = self.first_frame;
             if !copy_full && frame_info.TotalMetadataBufferSize > 0 {
+                let needed_moves = (frame_info.TotalMetadataBufferSize as usize)
+                    / size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+                if self.raw_moves.len() < needed_moves {
+                    self.raw_moves
+                        .resize(needed_moves, DXGI_OUTDUPL_MOVE_RECT::default());
+                }
+                let mut move_bytes = 0u32;
+                let move_buf_bytes =
+                    (self.raw_moves.len() * size_of::<DXGI_OUTDUPL_MOVE_RECT>()) as u32;
+                let move_ok = self
+                    .duplication
+                    .GetFrameMoveRects(move_buf_bytes, self.raw_moves.as_mut_ptr(), &mut move_bytes)
+                    .is_ok();
+
+                if move_ok {
+                    let count = (move_bytes as usize) / size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+                    let sw = self.width as i32;
+                    let sh = self.height as i32;
+                    for m in &self.raw_moves[..count] {
+                        let mw = m.DestinationRect.right - m.DestinationRect.left;
+                        let mh = m.DestinationRect.bottom - m.DestinationRect.top;
+                        let sx = m.SourcePoint.x;
+                        let sy = m.SourcePoint.y;
+                        let dx = m.DestinationRect.left;
+                        let dy = m.DestinationRect.top;
+                        if mw > 0
+                            && mh > 0
+                            && sx >= 0
+                            && sy >= 0
+                            && dx >= 0
+                            && dy >= 0
+                            && sx + mw <= sw
+                            && sy + mh <= sh
+                            && dx + mw <= sw
+                            && dy + mh <= sh
+                        {
+                            self.moves.push(MoveRect {
+                                src_x: sx as u16,
+                                src_y: sy as u16,
+                                dst_x: dx as u16,
+                                dst_y: dy as u16,
+                                width: mw as u16,
+                                height: mh as u16,
+                            });
+                        }
+                    }
+                }
+
                 let needed_rects =
                     (frame_info.TotalMetadataBufferSize as usize) / size_of::<RECT>();
                 if self.raw_dirty.len() < needed_rects {
@@ -221,11 +276,11 @@ impl ScreenCapturer for DxgiCapturer {
                 }
                 let mut required_bytes = 0u32;
                 let buf_bytes = (self.raw_dirty.len() * size_of::<RECT>()) as u32;
-                if self
+                let dirty_ok = self
                     .duplication
                     .GetFrameDirtyRects(buf_bytes, self.raw_dirty.as_mut_ptr(), &mut required_bytes)
-                    .is_ok()
-                {
+                    .is_ok();
+                if dirty_ok {
                     let count = (required_bytes as usize) / size_of::<RECT>();
                     for r in &self.raw_dirty[..count] {
                         if r.right > r.left && r.bottom > r.top {
@@ -238,14 +293,23 @@ impl ScreenCapturer for DxgiCapturer {
                         }
                     }
                 }
+                if !move_ok || !dirty_ok {
+                    copy_full = true;
+                    self.moves.clear();
+                    self.dirty.clear();
+                }
             }
 
-            if self.dirty.is_empty() {
+            if !copy_full && self.dirty.is_empty() && self.moves.is_empty() {
                 if frame_info.AccumulatedFrames == 0 && !self.first_frame {
                     let _ = self.duplication.ReleaseFrame();
                     return Ok(None);
                 }
                 copy_full = true;
+            }
+            if copy_full {
+                self.moves.clear();
+                self.dirty.clear();
                 self.dirty.push(Rect {
                     left: 0,
                     top: 0,
@@ -254,86 +318,114 @@ impl ScreenCapturer for DxgiCapturer {
                 });
             }
 
-            if copy_full {
-                self.context.CopyResource(&self.staging, &src_tex);
+            let dst_stride = self.width as usize * 4;
+            if copy_full || !self.dirty.is_empty() {
+                if copy_full {
+                    self.context.CopyResource(&self.staging, &src_tex);
+                } else {
+                    for r in &self.dirty {
+                        let left = r.left.max(0) as u32;
+                        let top = r.top.max(0) as u32;
+                        let right = r.right.min(self.width as i32).max(0) as u32;
+                        let bottom = r.bottom.min(self.height as i32).max(0) as u32;
+                        if right <= left || bottom <= top {
+                            continue;
+                        }
+                        let src_box = D3D11_BOX {
+                            left,
+                            top,
+                            front: 0,
+                            right,
+                            bottom,
+                            back: 1,
+                        };
+                        self.context.CopySubresourceRegion(
+                            &self.staging,
+                            0,
+                            src_box.left,
+                            src_box.top,
+                            0,
+                            &src_tex,
+                            0,
+                            Some(&src_box),
+                        );
+                    }
+                }
+
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                let map_res = self
+                    .context
+                    .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped));
+                // GPU copy to staging completed during Map(); release desktop frame before CPU readback.
+                let _ = self.duplication.ReleaseFrame();
+                if let Err(e) = map_res {
+                    return Err(win_err(e));
+                }
+
+                if !copy_full && !self.moves.is_empty() {
+                    apply_move_rects_bgra(
+                        &mut self.bgra,
+                        dst_stride,
+                        self.width,
+                        self.height,
+                        &self.moves,
+                    );
+                }
+
+                let src_stride = mapped.RowPitch as usize;
+                let src_ptr = mapped.pData as *const u8;
+
+                if copy_full {
+                    for y in 0..self.height as usize {
+                        let src_row =
+                            std::slice::from_raw_parts(src_ptr.add(y * src_stride), dst_stride);
+                        let dst_row = &mut self.bgra[y * dst_stride..(y + 1) * dst_stride];
+                        dst_row.copy_from_slice(src_row);
+                    }
+                } else {
+                    for r in &self.dirty {
+                        let x0 = (r.left.max(0) as usize).min(self.width as usize);
+                        let x1 = (r.right.max(0) as usize).min(self.width as usize);
+                        let y0 = (r.top.max(0) as usize).min(self.height as usize);
+                        let y1 = (r.bottom.max(0) as usize).min(self.height as usize);
+                        let byte_w = x1.saturating_sub(x0) * 4;
+                        if byte_w == 0 {
+                            continue;
+                        }
+                        for y in y0..y1 {
+                            let src_row = std::slice::from_raw_parts(
+                                src_ptr.add(y * src_stride + x0 * 4),
+                                byte_w,
+                            );
+                            let dst_off = y * dst_stride + x0 * 4;
+                            self.bgra[dst_off..dst_off + byte_w].copy_from_slice(src_row);
+                        }
+                    }
+                }
+
+                self.context.Unmap(&self.staging, 0);
             } else {
-                for r in &self.dirty {
-                    let src_box = D3D11_BOX {
-                        left: r.left.max(0) as u32,
-                        top: r.top.max(0) as u32,
-                        front: 0,
-                        right: (r.right.min(self.width as i32)) as u32,
-                        bottom: (r.bottom.min(self.height as i32)) as u32,
-                        back: 1,
-                    };
-                    self.context.CopySubresourceRegion(
-                        &self.staging,
-                        0,
-                        src_box.left,
-                        src_box.top,
-                        0,
-                        &src_tex,
-                        0,
-                        Some(&src_box),
+                let _ = self.duplication.ReleaseFrame();
+                if !self.moves.is_empty() {
+                    apply_move_rects_bgra(
+                        &mut self.bgra,
+                        dst_stride,
+                        self.width,
+                        self.height,
+                        &self.moves,
                     );
                 }
             }
 
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            let map_res = self
-                .context
-                .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped));
-            if let Err(e) = map_res {
-                let _ = self.duplication.ReleaseFrame();
-                return Err(win_err(e));
-            }
-
-            let dst_stride = self.width as usize * 4;
-            let src_stride = mapped.RowPitch as usize;
-            let src_ptr = mapped.pData as *const u8;
-
-            if copy_full {
-                for y in 0..self.height as usize {
-                    let src_row = std::slice::from_raw_parts(src_ptr.add(y * src_stride), dst_stride);
-                    let dst_row = &mut self.bgra[y * dst_stride..(y + 1) * dst_stride];
-                    dst_row.copy_from_slice(src_row);
-                }
-            } else {
-                for r in &self.dirty {
-                    let x0 = (r.left.max(0) as usize).min(self.width as usize);
-                    let x1 = (r.right.max(0) as usize).min(self.width as usize);
-                    let y0 = (r.top.max(0) as usize).min(self.height as usize);
-                    let y1 = (r.bottom.max(0) as usize).min(self.height as usize);
-                    let byte_w = (x1 - x0) * 4;
-                    if byte_w == 0 {
-                        continue;
-                    }
-                    for y in y0..y1 {
-                        let src_row = std::slice::from_raw_parts(
-                            src_ptr.add(y * src_stride + x0 * 4),
-                            byte_w,
-                        );
-                        let dst_off = y * dst_stride + x0 * 4;
-                        self.bgra[dst_off..dst_off + byte_w].copy_from_slice(src_row);
-                    }
-                }
-            }
-
-            self.context.Unmap(&self.staging, 0);
-            let _ = self.duplication.ReleaseFrame();
             self.first_frame = false;
-
-            let (cursor_x, cursor_y, cursor_visible) = query_cursor(self.width, self.height);
 
             Ok(Some(CapturedFrame {
                 width: self.width,
                 height: self.height,
                 stride_bytes: dst_stride,
                 bgra: &self.bgra,
+                move_rects: &self.moves,
                 dirty_rects: &self.dirty,
-                cursor_x,
-                cursor_y,
-                cursor_visible,
             }))
         }
     }
@@ -418,41 +510,23 @@ impl ScreenCapturer for GdiCapturer {
             let _ = DeleteDC(mem_dc);
             ReleaseDC(None, screen_dc);
 
-            let (cursor_x, cursor_y, cursor_visible) = query_cursor(self.width, self.height);
-
             Ok(Some(CapturedFrame {
                 width: self.width,
                 height: self.height,
                 stride_bytes: self.width as usize * 4,
                 bgra: &self.bgra,
+                move_rects: &[],
                 dirty_rects: &self.dirty,
-                cursor_x,
-                cursor_y,
-                cursor_visible,
             }))
         }
     }
 }
 
-fn query_cursor(width: u16, height: u16) -> (u16, u16, bool) {
-    unsafe {
-        let mut ci = CURSORINFO {
-            cbSize: size_of::<CURSORINFO>() as u32,
-            ..zeroed()
-        };
-        if GetCursorInfo(&mut ci).is_ok() {
-            let visible = (ci.flags.0 & CURSOR_SHOWING.0) != 0;
-            let cx = ci.ptScreenPos.x.clamp(0, width.saturating_sub(1) as i32) as u16;
-            let cy = ci.ptScreenPos.y.clamp(0, height.saturating_sub(1) as i32) as u16;
-            return (cx, cy, visible);
-        }
-    }
-    (0, 0, false)
-}
-
 pub struct WindowsInputInjector {
     held_vks: HashSet<u16>,
     held_btns: u8,
+    cached_dims: (u16, u16),
+    vscreen: (i32, i32, i32, i32),
 }
 
 impl WindowsInputInjector {
@@ -460,6 +534,8 @@ impl WindowsInputInjector {
         Self {
             held_vks: HashSet::new(),
             held_btns: 0,
+            cached_dims: (0, 0),
+            vscreen: (0, 0, 1, 1),
         }
     }
 }
@@ -467,10 +543,15 @@ impl WindowsInputInjector {
 impl InputInjector for WindowsInputInjector {
     fn move_mouse(&mut self, x: u16, y: u16, screen_w: u16, screen_h: u16) {
         unsafe {
-            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
-            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+            if self.cached_dims != (screen_w, screen_h) {
+                let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+                let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+                self.vscreen = (vx, vy, vw, vh);
+                self.cached_dims = (screen_w, screen_h);
+            }
+            let (vx, vy, vw, vh) = self.vscreen;
 
             let abs_x = if screen_w > 1 {
                 ((x as i64 - vx as i64) * 65535) / vw as i64

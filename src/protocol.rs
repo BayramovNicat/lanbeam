@@ -1,10 +1,11 @@
 use std::io::{self, Read, Write};
 use std::net::Ipv4Addr;
+use std::time::Instant;
 
 pub const DISCOVERY_PORT: u16 = 49777;
 pub const STREAM_PORT: u16 = 49777;
 pub const MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 77);
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 
 const MAX_PACKET_SIZE: usize = 32 * 1024 * 1024;
 const BEACON_MAGIC: &[u8; 4] = b"MWD1";
@@ -17,6 +18,16 @@ pub struct BeaconPacket {
     pub width: u16,
     pub height: u16,
     pub hostname: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoveRect {
+    pub src_x: u16,
+    pub src_y: u16,
+    pub dst_x: u16,
+    pub dst_y: u16,
+    pub width: u16,
+    pub height: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +58,14 @@ pub struct EncodedTile {
     pub ty: u16,
     pub codec: TileCodec,
     pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileRef<'a> {
+    pub tx: u16,
+    pub ty: u16,
+    pub codec: TileCodec,
+    pub data: &'a [u8],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +117,7 @@ impl ClipboardFormat {
 
 pub const MAX_CLIPBOARD_BYTES: usize = 24 * 1024 * 1024;
 
+// Note: server message tag 0x04 is reserved for future Phase 2 hardware VideoFrame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerMsg {
     Hello {
@@ -109,9 +129,9 @@ pub enum ServerMsg {
         frame_id: u32,
         width: u16,
         height: u16,
-        cursor_x: u16,
-        cursor_y: u16,
-        cursor_visible: bool,
+        capture_us: u64,
+        encode_us: u32,
+        move_rects: Vec<MoveRect>,
         tiles: Vec<EncodedTile>,
     },
     ClipboardSet {
@@ -121,13 +141,52 @@ pub enum ServerMsg {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerMsgRef<'a> {
+    Hello {
+        width: u16,
+        height: u16,
+        hostname: String,
+    },
+    FrameUpdate {
+        frame_id: u32,
+        width: u16,
+        height: u16,
+        capture_us: u64,
+        encode_us: u32,
+        move_rects: Vec<MoveRect>,
+        tiles: Vec<TileRef<'a>>,
+    },
+    ClipboardSet {
+        format: ClipboardFormat,
+        data: &'a [u8],
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientMsg {
-    Hello { version: u8 },
-    FrameAck { frame_id: u32 },
-    MouseMove { x: u16, y: u16 },
-    MouseButton { button: MouseBtn, pressed: bool },
-    MouseWheel { delta_x: i16, delta_y: i16 },
-    KeyEvent { vk: u16, pressed: bool },
+    Hello {
+        version: u8,
+    },
+    FrameAck {
+        frame_id: u32,
+        echo_capture_us: u64,
+    },
+    MouseMove {
+        x: u16,
+        y: u16,
+    },
+    MouseButton {
+        button: MouseBtn,
+        pressed: bool,
+    },
+    MouseWheel {
+        delta_x: i16,
+        delta_y: i16,
+    },
+    KeyEvent {
+        vk: u16,
+        pressed: bool,
+    },
     ClipboardSet {
         format: ClipboardFormat,
         data: Vec<u8>,
@@ -178,15 +237,76 @@ pub fn decode_beacon(buf: &[u8]) -> Option<BeaconPacket> {
     })
 }
 
-pub fn write_server_msg<W: Write>(w: &mut W, msg: &ServerMsg, scratch: &mut Vec<u8>) -> io::Result<()> {
+#[allow(clippy::too_many_arguments)]
+pub fn serialize_frame_update_into(
+    scratch: &mut Vec<u8>,
+    frame_id: u32,
+    width: u16,
+    height: u16,
+    capture_us: u64,
+    encode_us: u32,
+    move_rects: &[MoveRect],
+    tiles: &[EncodedTile],
+) {
     scratch.clear();
     scratch.extend_from_slice(&[0u8; 4]); // length placeholder
+    scratch.push(0x02);
+    scratch.extend_from_slice(&frame_id.to_le_bytes());
+    scratch.extend_from_slice(&width.to_le_bytes());
+    scratch.extend_from_slice(&height.to_le_bytes());
+    scratch.extend_from_slice(&capture_us.to_le_bytes());
+    scratch.extend_from_slice(&encode_us.to_le_bytes());
+    let move_count = move_rects.len().min(u16::MAX as usize);
+    scratch.extend_from_slice(&(move_count as u16).to_le_bytes());
+    for mr in &move_rects[..move_count] {
+        scratch.extend_from_slice(&mr.src_x.to_le_bytes());
+        scratch.extend_from_slice(&mr.src_y.to_le_bytes());
+        scratch.extend_from_slice(&mr.dst_x.to_le_bytes());
+        scratch.extend_from_slice(&mr.dst_y.to_le_bytes());
+        scratch.extend_from_slice(&mr.width.to_le_bytes());
+        scratch.extend_from_slice(&mr.height.to_le_bytes());
+    }
+    scratch.extend_from_slice(&(tiles.len() as u32).to_le_bytes());
+    for tile in tiles {
+        scratch.extend_from_slice(&tile.tx.to_le_bytes());
+        scratch.extend_from_slice(&tile.ty.to_le_bytes());
+        scratch.push(tile.codec as u8);
+        scratch.extend_from_slice(&(tile.data.len() as u32).to_le_bytes());
+        scratch.extend_from_slice(&tile.data);
+    }
+    let payload_len = (scratch.len() - 4) as u32;
+    scratch[..4].copy_from_slice(&payload_len.to_le_bytes());
+}
+
+pub fn serialize_server_msg_into(scratch: &mut Vec<u8>, msg: &ServerMsg) {
     match msg {
+        ServerMsg::FrameUpdate {
+            frame_id,
+            width,
+            height,
+            capture_us,
+            encode_us,
+            move_rects,
+            tiles,
+        } => {
+            serialize_frame_update_into(
+                scratch,
+                *frame_id,
+                *width,
+                *height,
+                *capture_us,
+                *encode_us,
+                move_rects,
+                tiles,
+            );
+        }
         ServerMsg::Hello {
             width,
             height,
             hostname,
         } => {
+            scratch.clear();
+            scratch.extend_from_slice(&[0u8; 4]);
             scratch.push(0x01);
             scratch.extend_from_slice(&width.to_le_bytes());
             scratch.extend_from_slice(&height.to_le_bytes());
@@ -194,69 +314,85 @@ pub fn write_server_msg<W: Write>(w: &mut W, msg: &ServerMsg, scratch: &mut Vec<
             let name_len = name_bytes.len().min(64);
             scratch.push(name_len as u8);
             scratch.extend_from_slice(&name_bytes[..name_len]);
-        }
-        ServerMsg::FrameUpdate {
-            frame_id,
-            width,
-            height,
-            cursor_x,
-            cursor_y,
-            cursor_visible,
-            tiles,
-        } => {
-            scratch.push(0x02);
-            scratch.extend_from_slice(&frame_id.to_le_bytes());
-            scratch.extend_from_slice(&width.to_le_bytes());
-            scratch.extend_from_slice(&height.to_le_bytes());
-            scratch.extend_from_slice(&cursor_x.to_le_bytes());
-            scratch.extend_from_slice(&cursor_y.to_le_bytes());
-            scratch.push(u8::from(*cursor_visible));
-            scratch.extend_from_slice(&(tiles.len() as u32).to_le_bytes());
-            for tile in tiles {
-                scratch.extend_from_slice(&tile.tx.to_le_bytes());
-                scratch.extend_from_slice(&tile.ty.to_le_bytes());
-                scratch.push(tile.codec as u8);
-                scratch.extend_from_slice(&(tile.data.len() as u32).to_le_bytes());
-                scratch.extend_from_slice(&tile.data);
-            }
+            let payload_len = (scratch.len() - 4) as u32;
+            scratch[..4].copy_from_slice(&payload_len.to_le_bytes());
         }
         ServerMsg::ClipboardSet { format, data } => {
+            scratch.clear();
+            scratch.extend_from_slice(&[0u8; 4]);
             scratch.push(0x03);
             scratch.push(*format as u8);
             scratch.extend_from_slice(&(data.len() as u32).to_le_bytes());
             scratch.extend_from_slice(data);
+            let payload_len = (scratch.len() - 4) as u32;
+            scratch[..4].copy_from_slice(&payload_len.to_le_bytes());
         }
     }
-    let payload_len = (scratch.len() - 4) as u32;
-    scratch[..4].copy_from_slice(&payload_len.to_le_bytes());
+}
+
+pub fn write_server_msg<W: Write>(
+    w: &mut W,
+    msg: &ServerMsg,
+    scratch: &mut Vec<u8>,
+) -> io::Result<()> {
+    serialize_server_msg_into(scratch, msg);
     w.write_all(scratch)
 }
 
-pub fn read_server_msg<R: Read>(r: &mut R, scratch: &mut Vec<u8>) -> io::Result<ServerMsg> {
-    let payload = read_framed_payload(r, scratch)?;
+pub fn read_server_msg_borrowed<'a, R: Read>(
+    r: &mut R,
+    scratch: &'a mut Vec<u8>,
+) -> io::Result<ServerMsgRef<'a>> {
+    let (msg, _, _) = read_server_msg_borrowed_timed(r, scratch)?;
+    Ok(msg)
+}
+
+pub fn read_server_msg_borrowed_timed<'a, R: Read>(
+    r: &mut R,
+    scratch: &'a mut Vec<u8>,
+) -> io::Result<(ServerMsgRef<'a>, u32, usize)> {
+    let (payload, wire_us) = read_framed_payload_timed(r, scratch)?;
+    let wire_bytes = payload.len() + 4;
     if payload.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "empty message"));
     }
     let mut cur = CursorReader::new(payload);
-    match cur.read_u8()? {
+    let msg = match cur.read_u8()? {
         0x01 => {
             let width = cur.read_u16()?;
             let height = cur.read_u16()?;
             let name_len = cur.read_u8()? as usize;
             let name_bytes = cur.read_bytes(name_len)?;
-            Ok(ServerMsg::Hello {
+            ServerMsgRef::Hello {
                 width,
                 height,
                 hostname: String::from_utf8_lossy(name_bytes).into_owned(),
-            })
+            }
         }
         0x02 => {
             let frame_id = cur.read_u32()?;
             let width = cur.read_u16()?;
             let height = cur.read_u16()?;
-            let cursor_x = cur.read_u16()?;
-            let cursor_y = cur.read_u16()?;
-            let cursor_visible = cur.read_u8()? != 0;
+            let capture_us = cur.read_u64()?;
+            let encode_us = cur.read_u32()?;
+            let move_count = cur.read_u16()? as usize;
+            let mut move_rects = Vec::with_capacity(move_count.min(1024));
+            for _ in 0..move_count {
+                let src_x = cur.read_u16()?;
+                let src_y = cur.read_u16()?;
+                let dst_x = cur.read_u16()?;
+                let dst_y = cur.read_u16()?;
+                let mw = cur.read_u16()?;
+                let mh = cur.read_u16()?;
+                move_rects.push(MoveRect {
+                    src_x,
+                    src_y,
+                    dst_x,
+                    dst_y,
+                    width: mw,
+                    height: mh,
+                });
+            }
             let tile_count = cur.read_u32()? as usize;
             let mut tiles = Vec::with_capacity(tile_count.min(16384));
             for _ in 0..tile_count {
@@ -264,23 +400,23 @@ pub fn read_server_msg<R: Read>(r: &mut R, scratch: &mut Vec<u8>) -> io::Result<
                 let ty = cur.read_u16()?;
                 let codec = TileCodec::from_u8(cur.read_u8()?)?;
                 let data_len = cur.read_u32()? as usize;
-                let data = cur.read_bytes(data_len)?.to_vec();
-                tiles.push(EncodedTile {
+                let data = cur.read_bytes(data_len)?;
+                tiles.push(TileRef {
                     tx,
                     ty,
                     codec,
                     data,
                 });
             }
-            Ok(ServerMsg::FrameUpdate {
+            ServerMsgRef::FrameUpdate {
                 frame_id,
                 width,
                 height,
-                cursor_x,
-                cursor_y,
-                cursor_visible,
+                capture_us,
+                encode_us,
+                move_rects,
                 tiles,
-            })
+            }
         }
         0x03 => {
             let format = ClipboardFormat::from_u8(cur.read_u8()?)?;
@@ -291,17 +427,68 @@ pub fn read_server_msg<R: Read>(r: &mut R, scratch: &mut Vec<u8>) -> io::Result<
                     format!("clipboard payload too large: {data_len}"),
                 ));
             }
-            let data = cur.read_bytes(data_len)?.to_vec();
-            Ok(ServerMsg::ClipboardSet { format, data })
+            let data = cur.read_bytes(data_len)?;
+            ServerMsgRef::ClipboardSet { format, data }
         }
-        other => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("unknown server msg tag: {other}"),
-        )),
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown server msg tag: {other}"),
+            ));
+        }
+    };
+    Ok((msg, wire_us, wire_bytes))
+}
+
+#[allow(dead_code)]
+pub fn read_server_msg<R: Read>(r: &mut R, scratch: &mut Vec<u8>) -> io::Result<ServerMsg> {
+    match read_server_msg_borrowed(r, scratch)? {
+        ServerMsgRef::Hello {
+            width,
+            height,
+            hostname,
+        } => Ok(ServerMsg::Hello {
+            width,
+            height,
+            hostname,
+        }),
+        ServerMsgRef::FrameUpdate {
+            frame_id,
+            width,
+            height,
+            capture_us,
+            encode_us,
+            move_rects,
+            tiles,
+        } => Ok(ServerMsg::FrameUpdate {
+            frame_id,
+            width,
+            height,
+            capture_us,
+            encode_us,
+            move_rects,
+            tiles: tiles
+                .into_iter()
+                .map(|t| EncodedTile {
+                    tx: t.tx,
+                    ty: t.ty,
+                    codec: t.codec,
+                    data: t.data.to_vec(),
+                })
+                .collect(),
+        }),
+        ServerMsgRef::ClipboardSet { format, data } => Ok(ServerMsg::ClipboardSet {
+            format,
+            data: data.to_vec(),
+        }),
     }
 }
 
-pub fn write_client_msg<W: Write>(w: &mut W, msg: &ClientMsg, scratch: &mut Vec<u8>) -> io::Result<()> {
+pub fn write_client_msg<W: Write>(
+    w: &mut W,
+    msg: &ClientMsg,
+    scratch: &mut Vec<u8>,
+) -> io::Result<()> {
     scratch.clear();
     scratch.extend_from_slice(&[0u8; 4]);
     match msg {
@@ -309,9 +496,13 @@ pub fn write_client_msg<W: Write>(w: &mut W, msg: &ClientMsg, scratch: &mut Vec<
             scratch.push(0x10);
             scratch.push(*version);
         }
-        ClientMsg::FrameAck { frame_id } => {
+        ClientMsg::FrameAck {
+            frame_id,
+            echo_capture_us,
+        } => {
             scratch.push(0x11);
             scratch.extend_from_slice(&frame_id.to_le_bytes());
+            scratch.extend_from_slice(&echo_capture_us.to_le_bytes());
         }
         ClientMsg::MouseMove { x, y } => {
             scratch.push(0x12);
@@ -346,7 +537,7 @@ pub fn write_client_msg<W: Write>(w: &mut W, msg: &ClientMsg, scratch: &mut Vec<
 }
 
 pub fn read_client_msg<R: Read>(r: &mut R, scratch: &mut Vec<u8>) -> io::Result<ClientMsg> {
-    let payload = read_framed_payload(r, scratch)?;
+    let (payload, _) = read_framed_payload_timed(r, scratch)?;
     let mut cur = CursorReader::new(payload);
     match cur.read_u8()? {
         0x10 => Ok(ClientMsg::Hello {
@@ -354,6 +545,7 @@ pub fn read_client_msg<R: Read>(r: &mut R, scratch: &mut Vec<u8>) -> io::Result<
         }),
         0x11 => Ok(ClientMsg::FrameAck {
             frame_id: cur.read_u32()?,
+            echo_capture_us: cur.read_u64()?,
         }),
         0x12 => Ok(ClientMsg::MouseMove {
             x: cur.read_u16()?,
@@ -390,9 +582,13 @@ pub fn read_client_msg<R: Read>(r: &mut R, scratch: &mut Vec<u8>) -> io::Result<
     }
 }
 
-fn read_framed_payload<'a, R: Read>(r: &mut R, scratch: &'a mut Vec<u8>) -> io::Result<&'a [u8]> {
+fn read_framed_payload_timed<'a, R: Read>(
+    r: &mut R,
+    scratch: &'a mut Vec<u8>,
+) -> io::Result<(&'a [u8], u32)> {
     let mut len_buf = [0u8; 4];
     r.read_exact(&mut len_buf)?;
+    let t_payload = Instant::now();
     let len = u32::from_le_bytes(len_buf) as usize;
     if len == 0 || len > MAX_PACKET_SIZE {
         return Err(io::Error::new(
@@ -402,7 +598,8 @@ fn read_framed_payload<'a, R: Read>(r: &mut R, scratch: &'a mut Vec<u8>) -> io::
     }
     scratch.resize(len, 0);
     r.read_exact(scratch)?;
-    Ok(scratch.as_slice())
+    let wire_us = t_payload.elapsed().as_micros().min(u32::MAX as u128) as u32;
+    Ok((scratch.as_slice(), wire_us))
 }
 
 struct CursorReader<'a> {
@@ -441,6 +638,13 @@ impl<'a> CursorReader<'a> {
     fn read_u32(&mut self) -> io::Result<u32> {
         let b = self.read_bytes(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_u64(&mut self) -> io::Result<u64> {
+        let b = self.read_bytes(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
     }
 }
 
@@ -505,6 +709,7 @@ mod tests {
 
     #[test]
     fn server_and_client_msg_roundtrip() {
+        assert_eq!(PROTOCOL_VERSION, 2);
         let mut buf = Vec::new();
         let mut scratch = Vec::new();
         let srv_msgs = vec![
@@ -517,9 +722,16 @@ mod tests {
                 frame_id: 42,
                 width: 2560,
                 height: 1440,
-                cursor_x: 500,
-                cursor_y: 300,
-                cursor_visible: true,
+                capture_us: 123_456_789,
+                encode_us: 1450,
+                move_rects: vec![MoveRect {
+                    src_x: 10,
+                    src_y: 120,
+                    dst_x: 10,
+                    dst_y: 20,
+                    width: 800,
+                    height: 600,
+                }],
                 tiles: vec![EncodedTile {
                     tx: 3,
                     ty: 7,
@@ -542,10 +754,37 @@ mod tests {
             assert_eq!(expected, &got);
         }
 
+        // Verify zero-copy borrowed reader on FrameUpdate
+        let mut cur2 = Cursor::new(&buf);
+        let _ = read_server_msg_borrowed(&mut cur2, &mut rscratch).unwrap();
+        match read_server_msg_borrowed(&mut cur2, &mut rscratch).unwrap() {
+            ServerMsgRef::FrameUpdate {
+                frame_id,
+                capture_us,
+                encode_us,
+                move_rects,
+                tiles,
+                ..
+            } => {
+                assert_eq!(frame_id, 42);
+                assert_eq!(capture_us, 123_456_789);
+                assert_eq!(encode_us, 1450);
+                assert_eq!(move_rects.len(), 1);
+                assert_eq!(tiles.len(), 1);
+                assert_eq!(tiles[0].data, &[1, 2, 3, 4, 5]);
+            }
+            other => panic!("unexpected borrowed msg: {other:?}"),
+        }
+
         buf.clear();
         let cli_msgs = vec![
-            ClientMsg::Hello { version: 1 },
-            ClientMsg::FrameAck { frame_id: 42 },
+            ClientMsg::Hello {
+                version: PROTOCOL_VERSION,
+            },
+            ClientMsg::FrameAck {
+                frame_id: 42,
+                echo_capture_us: 123_456_789,
+            },
             ClientMsg::MouseMove { x: 100, y: 200 },
             ClientMsg::MouseButton {
                 button: MouseBtn::Right,

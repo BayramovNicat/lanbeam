@@ -1,8 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bench;
 mod codec;
 mod discovery;
 mod host;
+#[cfg(target_os = "macos")]
+mod metal_presenter;
 mod platform;
 mod protocol;
 mod ui_draw;
@@ -12,17 +15,21 @@ use discovery::{DiscoveryService, PeerInfo};
 use host::{HostService, HostStatus};
 use platform::RemoteShortcut;
 use protocol::{MouseBtn, STREAM_PORT};
+#[cfg(not(target_os = "macos"))]
 use softbuffer::{Context, Surface};
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(not(target_os = "macos"))]
 use std::num::NonZeroU32;
 use std::sync::Arc;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(not(target_os = "macos"))]
+use ui_draw::{blit_scaled_xrgb, fill_letterbox};
 use ui_draw::{
-    UiRect, blit_scaled_xrgb, compute_viewport, draw_cursor_overlay, draw_rounded_border,
-    draw_text, fill_circle, fill_letterbox, fill_rect, fill_rounded_rect, text_width,
+    UiRect, compute_viewport, draw_rounded_border, draw_text, fill_circle, fill_rect,
+    fill_rounded_rect, text_width,
 };
 use viewer::ViewerSession;
 use winit::application::ApplicationHandler;
@@ -76,7 +83,15 @@ struct App {
     can_share: bool,
 
     window: Option<Arc<Window>>,
+    #[cfg(target_os = "macos")]
+    metal: Option<metal_presenter::MetalPresenter>,
+    #[cfg(target_os = "macos")]
+    lobby_buf: Vec<u32>,
+    #[cfg(target_os = "macos")]
+    toolbar_buf: Vec<u32>,
+    #[cfg(not(target_os = "macos"))]
     surface: Option<Surface<Arc<Window>, Arc<Window>>>,
+    #[cfg(not(target_os = "macos"))]
     surface_size: Option<(u32, u32)>,
     occluded: bool,
     #[cfg(target_os = "windows")]
@@ -148,7 +163,15 @@ impl App {
             local_ip,
             can_share,
             window: None,
+            #[cfg(target_os = "macos")]
+            metal: None,
+            #[cfg(target_os = "macos")]
+            lobby_buf: Vec::new(),
+            #[cfg(target_os = "macos")]
+            toolbar_buf: Vec::new(),
+            #[cfg(not(target_os = "macos"))]
             surface: None,
+            #[cfg(not(target_os = "macos"))]
             surface_size: None,
             occluded: false,
             #[cfg(target_os = "windows")]
@@ -397,7 +420,10 @@ impl App {
         if let Some(v) = &self.viewer {
             v.set_occluded(false);
         }
-        self.surface_size = None;
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.surface_size = None;
+        }
         self.force_full_redraw = true;
         self.request_redraw();
     }
@@ -409,39 +435,63 @@ impl App {
         let Some(size) = self.window.as_ref().map(|w| w.inner_size()) else {
             return;
         };
-        let (Some(nw), Some(nh)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
+        if size.width == 0 || size.height == 0 {
             return;
-        };
-        let Some(mut surface) = self.surface.take() else {
-            return;
-        };
-        let dims = (size.width, size.height);
-        let resize_ok = if self.surface_size != Some(dims) {
-            if surface.resize(nw, nh).is_ok() {
-                self.surface_size = Some(dims);
-                true
-            } else {
-                false
-            }
-        } else {
-            true
-        };
-        if resize_ok
-            && let Ok(mut buffer) = surface.buffer_mut()
-        {
-            let win_w = size.width as usize;
-            let win_h = size.height as usize;
-
-            if self.viewer.is_some() {
-                self.render_viewer(&mut buffer, win_w, win_h);
-            } else {
-                self.render_lobby(&mut buffer, win_w, win_h);
-            }
-
-            let _ = buffer.present();
-            self.force_full_redraw = false;
         }
-        self.surface = Some(surface);
+        let win_w = size.width as usize;
+        let win_h = size.height as usize;
+
+        #[cfg(target_os = "macos")]
+        {
+            let Some(mut metal) = self.metal.take() else {
+                return;
+            };
+            if self.viewer.is_some() {
+                self.render_viewer_metal(&mut metal, win_w, win_h);
+            } else {
+                self.lobby_buf.resize(win_w * win_h, 0);
+                let mut tmp = std::mem::take(&mut self.lobby_buf);
+                self.render_lobby(&mut tmp, win_w, win_h);
+                metal.present_lobby(&tmp, size.width, size.height);
+                self.lobby_buf = tmp;
+            }
+            self.force_full_redraw = false;
+            self.metal = Some(metal);
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let (Some(nw), Some(nh)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
+                return;
+            };
+            let Some(mut surface) = self.surface.take() else {
+                return;
+            };
+            let dims = (size.width, size.height);
+            let resize_ok = if self.surface_size != Some(dims) {
+                if surface.resize(nw, nh).is_ok() {
+                    self.surface_size = Some(dims);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            if resize_ok
+                && let Ok(mut buffer) = surface.buffer_mut()
+            {
+                if self.viewer.is_some() {
+                    self.render_viewer(&mut buffer, win_w, win_h);
+                } else {
+                    self.render_lobby(&mut buffer, win_w, win_h);
+                }
+
+                let _ = buffer.present();
+                self.force_full_redraw = false;
+            }
+            self.surface = Some(surface);
+        }
     }
 
     fn render_lobby(&mut self, buf: &mut [u32], win_w: usize, win_h: usize) {
@@ -643,13 +693,95 @@ impl App {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn render_viewer_metal(
+        &mut self,
+        metal: &mut metal_presenter::MetalPresenter,
+        win_w: usize,
+        win_h: usize,
+    ) {
+        self.hit_boxes.clear();
+        let Some(viewer) = &self.viewer else {
+            return;
+        };
+
+        let force_full = self.force_full_redraw;
+        let (src_w, src_h, fps, kbps, hostname, disconnected_err) = {
+            let Ok(mut fb) = viewer.fb.lock() else {
+                return;
+            };
+            let disc = if !fb.connected {
+                Some(fb.error.clone().unwrap_or_else(|| "Disconnected".to_string()))
+            } else {
+                None
+            };
+            let dirty = fb.dirty.take();
+            if disc.is_none() {
+                metal.upload_remote_dirty(
+                    &fb.pixels,
+                    fb.width as u32,
+                    fb.height as u32,
+                    dirty,
+                    force_full,
+                );
+            }
+            (
+                fb.width as usize,
+                fb.height as usize,
+                fb.fps,
+                fb.kbps,
+                fb.hostname.clone(),
+                disc,
+            )
+        };
+
+        if let Some(err) = disconnected_err {
+            self.status_error = Some(err);
+            self.disconnect_viewer();
+            return;
+        }
+
+        let vp = compute_viewport(win_w, win_h, src_w, src_h, self.fit_to_window);
+        if self.toolbar_visible {
+            let s = self.ui_scale();
+            let bar_h = (40 * s).min(win_h as i32).max(1) as usize;
+            let hit_bar_y = (win_h as i32 - bar_h as i32).max(0);
+            self.toolbar_buf.resize(win_w * bar_h, 0);
+            draw_viewer_toolbar(
+                &mut self.toolbar_buf,
+                win_w,
+                bar_h,
+                0,
+                hit_bar_y,
+                s,
+                self.map_cmd_to_ctrl,
+                self.fit_to_window,
+                src_w,
+                src_h,
+                fps,
+                kbps,
+                &hostname,
+                &mut self.hit_boxes,
+            );
+            metal.present_viewer(
+                win_w as u32,
+                win_h as u32,
+                vp,
+                Some((&self.toolbar_buf, win_w as u32, bar_h as u32)),
+            );
+        } else {
+            metal.present_viewer(win_w as u32, win_h as u32, vp, None);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn render_viewer(&mut self, buf: &mut [u32], win_w: usize, win_h: usize) {
         self.hit_boxes.clear();
         let Some(viewer) = &self.viewer else {
             return;
         };
 
-        let (src_w, src_h, cx, cy, cvis, fps, kbps, hostname, disconnected_err) = {
+        let (src_w, src_h, fps, kbps, hostname, disconnected_err) = {
             let Ok(mut fb) = viewer.fb.lock() else {
                 return;
             };
@@ -661,8 +793,6 @@ impl App {
             };
 
             let vp = compute_viewport(win_w, win_h, fb.width as usize, fb.height as usize, self.fit_to_window);
-            // softbuffer does not preserve previous frame contents across buffer_mut() calls on macOS,
-            // so always blit the full cached framebuffer (which is already updated incrementally by TileDecoder).
             let bg = 0x000A_0D12;
             fill_letterbox(buf, win_w, win_h, vp, bg);
             blit_scaled_xrgb(
@@ -678,9 +808,6 @@ impl App {
             (
                 fb.width as usize,
                 fb.height as usize,
-                fb.cursor_x,
-                fb.cursor_y,
-                fb.cursor_visible,
                 fb.fps,
                 fb.kbps,
                 fb.hostname.clone(),
@@ -694,46 +821,26 @@ impl App {
             return;
         }
 
-        if cvis && src_w > 0 && src_h > 0 {
-            let vp = compute_viewport(win_w, win_h, src_w, src_h, self.fit_to_window);
-            let wx = vp.x + ((cx as i64 * vp.w as i64) / src_w as i64) as i32;
-            let wy = vp.y + ((cy as i64 * vp.h as i64) / src_h as i64) as i32;
-            draw_cursor_overlay(buf, win_w, win_h, wx, wy);
-        }
-
         if self.toolbar_visible {
             let s = self.ui_scale();
             let bar_h = 40 * s;
             let bar_y = (win_h as i32 - bar_h).max(0);
-            fill_rect(buf, win_w, win_h, UiRect { x: 0, y: bar_y, w: win_w as i32, h: bar_h }, 0x0015_1B24);
-            fill_rect(buf, win_w, win_h, UiRect { x: 0, y: bar_y, w: win_w as i32, h: s }, 0x0026_3244);
-
-            let disc_btn = UiRect { x: 10 * s, y: bar_y + 6 * s, w: 104 * s, h: 28 * s };
-            fill_rounded_rect(buf, win_w, win_h, disc_btn, 6 * s, 0x00DC_2626);
-            draw_text(buf, win_w, win_h, disc_btn.x + 12 * s, disc_btn.y + 10 * s, "Disconnect", 0x00FF_FFFF, s);
-            self.hit_boxes.push(HitBox { rect: disc_btn, action: HitAction::Disconnect });
-
-            let cmd_btn = UiRect { x: 122 * s, y: bar_y + 6 * s, w: 128 * s, h: 28 * s };
-            fill_rounded_rect(buf, win_w, win_h, cmd_btn, 6 * s, if self.map_cmd_to_ctrl { 0x0025_63EB } else { 0x0033_4155 });
-            let cmd_lbl = if self.map_cmd_to_ctrl { "Cmd->Ctrl: ON" } else { "Cmd->Ctrl: OFF" };
-            draw_text(buf, win_w, win_h, cmd_btn.x + 10 * s, cmd_btn.y + 10 * s, cmd_lbl, 0x00FF_FFFF, s);
-            self.hit_boxes.push(HitBox { rect: cmd_btn, action: HitAction::ToggleCmdCtrl });
-
-            let fit_btn = UiRect { x: 258 * s, y: bar_y + 6 * s, w: 68 * s, h: 28 * s };
-            fill_rounded_rect(buf, win_w, win_h, fit_btn, 6 * s, 0x0033_4155);
-            let fit_lbl = if self.fit_to_window { "Fit" } else { "1:1" };
-            let fx = fit_btn.x + (fit_btn.w - text_width(fit_lbl, s)) / 2;
-            draw_text(buf, win_w, win_h, fx, fit_btn.y + 10 * s, fit_lbl, 0x00FF_FFFF, s);
-            self.hit_boxes.push(HitBox { rect: fit_btn, action: HitAction::ToggleFit });
-
-            let snip_btn = UiRect { x: 334 * s, y: bar_y + 6 * s, w: 64 * s, h: 28 * s };
-            fill_rounded_rect(buf, win_w, win_h, snip_btn, 6 * s, 0x0033_4155);
-            let sx = snip_btn.x + (snip_btn.w - text_width("Snip", s)) / 2;
-            draw_text(buf, win_w, win_h, sx, snip_btn.y + 10 * s, "Snip", 0x00FF_FFFF, s);
-            self.hit_boxes.push(HitBox { rect: snip_btn, action: HitAction::SendWinSnip });
-
-            let stats = format!("{hostname} | {src_w}x{src_h} | {fps} fps | {kbps} kbps");
-            draw_text(buf, win_w, win_h, 412 * s, bar_y + 16 * s, &stats, 0x0094_A3B8, s);
+            draw_viewer_toolbar(
+                buf,
+                win_w,
+                win_h,
+                bar_y,
+                bar_y,
+                s,
+                self.map_cmd_to_ctrl,
+                self.fit_to_window,
+                src_w,
+                src_h,
+                fps,
+                kbps,
+                &hostname,
+                &mut self.hit_boxes,
+            );
         }
     }
 
@@ -741,21 +848,21 @@ impl App {
         let win = self.window.as_ref()?;
         let viewer = self.viewer.as_ref()?;
         let size = win.inner_size();
-        let fb = viewer.fb.lock().ok()?;
+        let (fb_w, fb_h) = viewer.screen_size();
         let vp = compute_viewport(
             size.width as usize,
             size.height as usize,
-            fb.width as usize,
-            fb.height as usize,
+            fb_w as usize,
+            fb_h as usize,
             self.fit_to_window,
         );
-        if vp.w <= 0 || vp.h <= 0 || fb.width == 0 || fb.height == 0 {
+        if vp.w <= 0 || vp.h <= 0 || fb_w == 0 || fb_h == 0 {
             return None;
         }
-        let rx = (((wx as i32 - vp.x) as f64 / vp.w as f64) * fb.width as f64)
-            .clamp(0.0, (fb.width - 1) as f64) as u16;
-        let ry = (((wy as i32 - vp.y) as f64 / vp.h as f64) * fb.height as f64)
-            .clamp(0.0, (fb.height - 1) as f64) as u16;
+        let rx = (((wx as i32 - vp.x) as f64 / vp.w as f64) * fb_w as f64)
+            .clamp(0.0, (fb_w - 1) as f64) as u16;
+        let ry = (((wy as i32 - vp.y) as f64 / vp.h as f64) * fb_h as f64)
+            .clamp(0.0, (fb_h - 1) as f64) as u16;
         Some((rx, ry))
     }
 
@@ -814,21 +921,24 @@ impl ApplicationHandler<AppEvent> for App {
         }
         if let Ok(win) = event_loop.create_window(attrs) {
             let win = Arc::new(win);
+            #[cfg(target_os = "macos")]
+            if let Ok(presenter) = metal_presenter::MetalPresenter::new(&win) {
+                self.window = Some(win);
+                self.metal = Some(presenter);
+                let caps_proxy = self.proxy.clone();
+                platform::install_caps_lock_monitor(
+                    Arc::clone(&self.shortcut_tap_active),
+                    move |sc| {
+                        let _ = caps_proxy.send_event(AppEvent::RemoteShortcut(sc));
+                    },
+                );
+            }
+            #[cfg(not(target_os = "macos"))]
             if let Ok(ctx) = Context::new(win.clone())
                 && let Ok(surf) = Surface::new(&ctx, win.clone())
             {
                 self.window = Some(win);
                 self.surface = Some(surf);
-                #[cfg(target_os = "macos")]
-                {
-                    let caps_proxy = self.proxy.clone();
-                    platform::install_caps_lock_monitor(
-                        Arc::clone(&self.shortcut_tap_active),
-                        move |sc| {
-                            let _ = caps_proxy.send_event(AppEvent::RemoteShortcut(sc));
-                        },
-                    );
-                }
             }
         }
     }
@@ -911,15 +1021,30 @@ impl ApplicationHandler<AppEvent> for App {
                     self.hide_to_tray();
                     return;
                 }
-                let _ = size;
-                self.surface_size = None;
+                #[cfg(target_os = "macos")]
+                if let (Some(metal), Some(win)) = (&mut self.metal, &self.window) {
+                    metal.resize(size.width, size.height, win.scale_factor());
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = size;
+                    self.surface_size = None;
+                }
                 self.force_full_redraw = true;
                 if !self.occluded {
                     self.request_redraw();
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
-                self.surface_size = None;
+                #[cfg(target_os = "macos")]
+                if let (Some(metal), Some(win)) = (&mut self.metal, &self.window) {
+                    let size = win.inner_size();
+                    metal.resize(size.width, size.height, win.scale_factor());
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    self.surface_size = None;
+                }
                 self.force_full_redraw = true;
                 if !self.occluded {
                     self.request_redraw();
@@ -1148,6 +1273,67 @@ impl ApplicationHandler<AppEvent> for App {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_viewer_toolbar(
+    buf: &mut [u32],
+    buf_w: usize,
+    buf_h: usize,
+    draw_y: i32,
+    hit_y: i32,
+    s: i32,
+    map_cmd_to_ctrl: bool,
+    fit_to_window: bool,
+    src_w: usize,
+    src_h: usize,
+    fps: u16,
+    kbps: u32,
+    hostname: &str,
+    hit_boxes: &mut Vec<HitBox>,
+) {
+    let bar_h = 40 * s;
+    fill_rect(buf, buf_w, buf_h, UiRect { x: 0, y: draw_y, w: buf_w as i32, h: bar_h }, 0x0015_1B24);
+    fill_rect(buf, buf_w, buf_h, UiRect { x: 0, y: draw_y, w: buf_w as i32, h: s }, 0x0026_3244);
+
+    let disc_draw = UiRect { x: 10 * s, y: draw_y + 6 * s, w: 104 * s, h: 28 * s };
+    fill_rounded_rect(buf, buf_w, buf_h, disc_draw, 6 * s, 0x00DC_2626);
+    draw_text(buf, buf_w, buf_h, disc_draw.x + 12 * s, disc_draw.y + 10 * s, "Disconnect", 0x00FF_FFFF, s);
+    hit_boxes.push(HitBox {
+        rect: UiRect { x: disc_draw.x, y: hit_y + 6 * s, w: disc_draw.w, h: disc_draw.h },
+        action: HitAction::Disconnect,
+    });
+
+    let cmd_draw = UiRect { x: 122 * s, y: draw_y + 6 * s, w: 128 * s, h: 28 * s };
+    fill_rounded_rect(buf, buf_w, buf_h, cmd_draw, 6 * s, if map_cmd_to_ctrl { 0x0025_63EB } else { 0x0033_4155 });
+    let cmd_lbl = if map_cmd_to_ctrl { "Cmd->Ctrl: ON" } else { "Cmd->Ctrl: OFF" };
+    draw_text(buf, buf_w, buf_h, cmd_draw.x + 10 * s, cmd_draw.y + 10 * s, cmd_lbl, 0x00FF_FFFF, s);
+    hit_boxes.push(HitBox {
+        rect: UiRect { x: cmd_draw.x, y: hit_y + 6 * s, w: cmd_draw.w, h: cmd_draw.h },
+        action: HitAction::ToggleCmdCtrl,
+    });
+
+    let fit_draw = UiRect { x: 258 * s, y: draw_y + 6 * s, w: 68 * s, h: 28 * s };
+    fill_rounded_rect(buf, buf_w, buf_h, fit_draw, 6 * s, 0x0033_4155);
+    let fit_lbl = if fit_to_window { "Fit" } else { "1:1" };
+    let fx = fit_draw.x + (fit_draw.w - text_width(fit_lbl, s)) / 2;
+    draw_text(buf, buf_w, buf_h, fx, fit_draw.y + 10 * s, fit_lbl, 0x00FF_FFFF, s);
+    hit_boxes.push(HitBox {
+        rect: UiRect { x: fit_draw.x, y: hit_y + 6 * s, w: fit_draw.w, h: fit_draw.h },
+        action: HitAction::ToggleFit,
+    });
+
+    let snip_draw = UiRect { x: 334 * s, y: draw_y + 6 * s, w: 64 * s, h: 28 * s };
+    fill_rounded_rect(buf, buf_w, buf_h, snip_draw, 6 * s, 0x0033_4155);
+    let sx = snip_draw.x + (snip_draw.w - text_width("Snip", s)) / 2;
+    draw_text(buf, buf_w, buf_h, sx, snip_draw.y + 10 * s, "Snip", 0x00FF_FFFF, s);
+    hit_boxes.push(HitBox {
+        rect: UiRect { x: snip_draw.x, y: hit_y + 6 * s, w: snip_draw.w, h: snip_draw.h },
+        action: HitAction::SendWinSnip,
+    });
+
+    let stats = format!("{hostname} | {src_w}x{src_h} | {fps} fps | {kbps} kbps");
+    draw_text(buf, buf_w, buf_h, 412 * s, draw_y + 16 * s, &stats, 0x0094_A3B8, s);
+}
+
 fn read_clipboard_ip() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
@@ -1175,6 +1361,37 @@ fn main() {
         && let Some(p) = args.get(pos + 1).and_then(|s| s.parse::<u16>().ok())
     {
         port = p;
+    }
+
+    if args.iter().any(|a| a == "--bench-local") {
+        bench::run_local_bench();
+        return;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--bench") {
+        let Some(raw) = args.get(pos + 1) else {
+            eprintln!("Usage: lanbeam --bench <ip[:port]> [--seconds N]");
+            std::process::exit(2);
+        };
+        let addr: SocketAddr = if let Ok(sa) = raw.parse::<SocketAddr>() {
+            sa
+        } else if let Ok(ip) = raw.parse::<IpAddr>() {
+            SocketAddr::new(ip, port)
+        } else {
+            eprintln!("Invalid benchmark address: {raw}");
+            std::process::exit(2);
+        };
+        let seconds = args
+            .iter()
+            .position(|a| a == "--seconds")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(10);
+        if let Err(e) = bench::run_live_bench(addr, seconds) {
+            eprintln!("Benchmark failed: {e}");
+            std::process::exit(1);
+        }
+        return;
     }
 
     let mut event_loop_builder = EventLoop::<AppEvent>::with_user_event();
